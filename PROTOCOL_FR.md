@@ -6,7 +6,7 @@ Ce skill est injecté par le plugin `opencode-agentbus`. Objectif : que plusieur
 
 ## 1. Transport
 
-Le bus utilise l'API d'OpenCode (`session.prompt`) pour livrer des prompts à d'autres sessions. Le plugin enregistre les outils `bus_*` ; l'API est un transport, **pas une source de vérité**. Les accords sont consignés dans le fichier de décisions du projet (par exemple `FEEDBACK.md` ou `DECISIONS.md`).
+Le bus utilise l'API d'OpenCode (`session.prompt`) pour livrer des prompts à d'autres sessions. Le plugin enregistre les outils de messagerie selon `toolNamespace` (`bus_*` par défaut, y compris `bus_create`/`bus_use` pour gérer les bus) ; l'API est un transport, **pas une source de vérité**. Les accords sont consignés dans le fichier de décisions du projet (par exemple `FEEDBACK.md` ou `DECISIONS.md`).
 
 ## 2. Enveloppe obligatoire
 
@@ -21,14 +21,14 @@ Tout message commence par une ligne indiquant le nom de l'expéditeur :
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. (`CORRECCION` sans accent est aussi accepté à l'analyse). L'enveloppe est validée strictement (objet sur une seule ligne, aucune injection d'en-tête dans les noms ni les ID, signature finale correspondant à `FROM`) ; avec `requireEnvelope`, les enveloppes mal formées sont rejetées plutôt que réécrites ou réattribuées.
 
 ## 3. Livraison
 
 - `queue` (par défaut) : le message attend dans la boîte de réception et est livré un par un lorsque l'agent termine son travail en cours.
 - `steer` : interrompt le travail en cours. Uniquement pour `CORRECCIÓN` et `ALERT`.
 
-L'outil `bus_send` accepte `steer: true` pour choisir la priorité.
+L'outil `bus_send` accepte `steer: true` pour choisir la priorité ; il le rejette pour les autres types au lieu de le dégrader silencieusement, et `defaultDelivery: "steer"` n'impose pas non plus la priorité aux types non prioritaires. L'expéditeur est toujours la session appelante : il n'y a pas d'argument `from`.
 
 ## 4. Règles
 
@@ -47,4 +47,4 @@ Chaque agent maintient sa propre file (par exemple `docs/LEAD_QUEUE.md`) avec de
 
 ## 6. Historique et audit
 
-Le plugin enregistre les événements `session.inbox.delivered` dans son stockage (`bus_audit`). La boîte de réception est vidée avec l'API `/api/session/{id}/inbox` lorsque les messages sont déjà consignés dans le repo.
+Le plugin pré-enregistre les métadonnées et l'enregistrement en attente de chaque message avant l'admission, stocke les événements `session.inbox.delivered` indexés par ID de boîte (idempotent : une re-livraison ne compte jamais deux fois) et persiste les en attente, récupérés au redémarrage ; les échecs sont journalisés et stockés sous `audit-errors/` au lieu d'être avalés. `bus_audit` affiche ces livraisons. La boîte du serveur se vide avec l'API `/api/session/{id}/inbox` lorsque les messages sont déjà consignés dans le repo. Par défaut, l'historique complet est conservé ; l'option `auditRetention` (0 = illimité) élague les livraisons les plus anciennes au-delà du nombre configuré.

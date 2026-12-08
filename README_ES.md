@@ -45,7 +45,6 @@ Opciones:
   "plugins": [{
     "package": "opencode-agentbus",
     "options": {
-      "self": "lead",
       "aliases": {
         "lead": "ses_...",
         "beam": "ses_...",
@@ -57,6 +56,7 @@ Opciones:
       "registerSkill": true,
       "registerCommands": true,
       "audit": true,
+      "auditRetention": 0,
       "toolNamespace": "bus"
     }
   }]
@@ -64,23 +64,24 @@ Opciones:
 ```
 
 Si no pasas `aliases`, regístralos en caliente con `bus_alias`. Para obtener los IDs:
-`opencode api get /api/session`.
+`opencode api get /api/session`. El remitente es siempre la sesión que llama: no existe argumento `from`, los envíos sin sesión fallan cerrados y la opción obsoleta `self` se ignora. `aliases` solo aplica mientras el bus activo aún no tiene miembros guardados. Los nombres de herramientas siguen a `toolNamespace` (`bus_send`, … por defecto). `auditRetention` vale `0` por defecto (conservar todo); un valor positivo poda las entradas de auditoría más antiguas más allá de ese conteo. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse.
 
 ## Herramientas
 
 | Herramienta | Uso |
 |---|---|
-| `bus_send` | Enviar mensaje con sobre; `steer: true` solo para correcciones/alertas |
-| `bus_read` | Leer mensajes ya entregados en una sesión (bajo demanda) |
-| `bus_inbox` | Listar mensajes enviados y aún no entregados (bajo demanda, sin polling) |
+| `bus_send` | Enviar mensaje con sobre (remitente = sesión que llama; `steer: true` solo para `CORRECCIÓN`/`ALERT`, rechazado en otros tipos) |
+| `bus_read` | Leer el texto completo de los mensajes del bus ya entregados en una sesión (el alias debe existir; `limit` 1–100, por defecto 8) |
+| `bus_inbox` | Listar mensajes del registro persistido de pendientes del plugin, aún no entregados (bajo demanda, sin polling) |
 | `bus_directory` | Listar alias y sesiones del proyecto |
 | `bus_alias` | Registrar alias → session ID (persistente) |
-| `bus_disconnect` | Desconectar un alias del bus activo (o del bus indicado en `bus`) |
+| `bus_disconnect` | Desconectar un alias del bus activo (o del indicado en `bus`); falla si el alias no existe |
 | `bus_status` | Healthcheck: activo, alias, contadores, pendientes y configuración |
 | `bus_audit` | Ver entregas capturadas por el plugin |
 | `bus_connect` | Conectar una sesión a un bus con nombre, con alias y rol |
-| `bus_use` | Seleccionar el bus activo de este proyecto |
+| `bus_use` | Seleccionar el bus activo de este proyecto (falla sin cambios si el bus no existe) |
 | `bus_buses` | Listar los buses con nombre y sus miembros |
+| `bus_create` | Crear un bus con nombre vacío (no lo activa) |
 | `bus_setup` | Registrar un alias desde un `sessionID` (o un índice cacheado), alias y rol |
 
 También registra el skill `agent-bus` (`autoinvoke: false`, se carga con `@agent-bus`) y **una sola**
@@ -124,10 +125,10 @@ Cada miembro se conecta con un alias y un rol:
 /bus-connect team lead lead
 ```
 
-También están las herramientas `bus.connect`, `bus.use` y `bus.buses`. El **bus activo** se guarda
+También están las herramientas `bus.create`, `bus.connect`, `bus.use`, `bus.buses` y `bus.disconnect` (con `bus`) para gestionar la pertenencia. El **bus activo** se guarda
 por proyecto; los miembros de cada bus se guardan de forma global, así que otro proyecto puede
 `bus.use("team")` y hablar con los mismos alias. Contadores y auditoría siguen separados por
-proyecto. Las entradas antiguas sin prefijo quedan como históricas y no se migran automáticamente.
+proyecto. Las entradas por proyecto guardadas con la clave legada anterior se siguen leyendo como respaldo y se fusionan en la auditoría; las escrituras nuevas usan una clave hasheada del directorio canónico completo, así que directorios que solo difieren en puntuación ya no colisionan. La pertenencia es por bus: una misma sesión puede estar en varios buses con alias distintos, y mover una sesión consiste en registrarla en el bus nuevo y desconectarla del viejo con `bus.disconnect` + `bus`. `/bus-setup` muestra el bus activo en su título, permite cambiar el bus activo y pregunta el bus destino al añadir una sesión.
 
 ## Mensaje
 
@@ -163,9 +164,7 @@ npm run typecheck
 npm test
 ```
 
-Requiere `@opencode/plugin` 2.4.1. La API del buzón pendiente no está expuesta en el SDK del
-plugin: `bus_read` lee la transcripción (mensajes entregados); para vaciar el buzón usa la API HTTP
-`DELETE /api/session/{id}/inbox/{inboxID}`.
+Requiere `@opencode/plugin` 2.4.1. El buzón pendiente del servidor no está expuesto en el SDK del plugin: `bus_read` devuelve el texto completo de los mensajes del bus entregados desde la transcripción (por defecto los últimos 8, `limit` acotado a 1–100), y `bus_inbox` lista el registro persistido de pendientes del propio plugin (recuperado al reiniciar), no el buzón del servidor; para vaciar el buzón del servidor usa la API HTTP `DELETE /api/session/{id}/inbox/{inboxID}`. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse, y un sobre compuesto localmente debe llevar como `FROM` a la sesión que compone. Las mutaciones de estado compartido se serializan en el proceso; la API de storage no ofrece atomicidad entre procesos, así que no se promete garantía entre procesos.
 
 
 ## Solución de problemas
@@ -180,6 +179,5 @@ plugin: `bus_read` lee la transcripción (mensajes entregados); para vaciar el b
   forma asíncrona. Espera un momento y repite.
 - **`rpc.unavailable: agentbus` en la TUI** — el RPC se registra por ubicación. Añade el plugin a `~/.config/opencode/opencode.jsonc` (aplica a todos los proyectos) o al `opencode.json(c)` del proyecto — `cli.json` solo carga la parte TUI — y reinicia. Una consulta HTTP sin `location[directory]` también devuelve `rpc.unavailable`; es normal.
 
-El lockfile usa `overrides` para fijar `glob` y `minimatch` a versiones parcheadas mientras
-`@opencode/util` 2.4.1 sigue pidiendo rangos vulnerables. `npm audit` informa 0 vulnerabilidades.
+El lockfile usa `overrides` para fijar `glob`, `minimatch`, `cross-spawn` y `tar` a versiones parcheadas mientras los rangos transitivos del árbol siguen pidiendo versiones vulnerables. `npm audit` informa 0 vulnerabilidades.
 Las overrides aplican a este repo; quien instale desde npm resuelve su propio árbol.

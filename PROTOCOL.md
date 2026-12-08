@@ -8,7 +8,7 @@ This skill is injected by the `opencode-agentbus` plugin. Goal: several agents w
 ## 1. Transport
 
 The bus uses the OpenCode API (`session.prompt`) to deliver prompts to other sessions. The plugin
-registers the `bus_*` tools; the API is transport, **not the source of truth**. Agreements are
+registers the messaging tools under the configured `toolNamespace` (`bus_*` by default, including `bus_create`/`bus_use` for bus management); the API is transport, **not the source of truth**. Agreements are
 written to the project's decision file (for example `FEEDBACK.md` or `DECISIONS.md`).
 
 ## 2. Mandatory envelope
@@ -24,7 +24,7 @@ Every message starts with a line naming the sender:
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. (`CORRECCION` without the accent is also accepted when parsing.) The envelope is validated strictly (single-line subject, no header injection in names or IDs, final signature matching `FROM`); with `requireEnvelope`, malformed envelopes are rejected rather than rewritten or re-attributed.
 
 ## 3. Delivery
 
@@ -32,7 +32,7 @@ Every message starts with a line naming the sender:
   finishes its current work.
 - `steer`: interrupts current work. Only for `CORRECCIÓN` and `ALERT`.
 
-The `bus_send` tool accepts `steer: true` to choose priority.
+The `bus_send` tool accepts `steer: true` to choose priority, and rejects it for other types instead of silently downgrading; `defaultDelivery: "steer"` likewise never forces priority delivery for non-priority types. The sender is always the calling session — there is no `from` argument.
 
 ## 4. Rules
 
@@ -60,5 +60,4 @@ Each agent keeps its own queue (for example `docs/LEAD_QUEUE.md`) with
 
 ## 6. History and audit
 
-The plugin stores `session.inbox.delivered` events in its storage (`bus_audit`). The inbox is
-drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo.
+The plugin pre-registers each message's metadata and pending record before admission, stores `session.inbox.delivered` events keyed by inbox ID (idempotent: redelivery never double-counts), and persists pending entries that are recovered on restart; failures are logged and stored under `audit-errors/` instead of being swallowed. `bus_audit` shows those deliveries. The server inbox itself is drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo. By default the audit history is kept in full; the `auditRetention` option (0 = unlimited) prunes the oldest deliveries beyond the configured count.

@@ -45,7 +45,6 @@ Options:
   "plugins": [{
     "package": "opencode-agentbus",
     "options": {
-      "self": "lead",
       "aliases": {
         "lead": "ses_...",
         "beam": "ses_...",
@@ -57,6 +56,7 @@ Options:
       "registerSkill": true,
       "registerCommands": true,
       "audit": true,
+      "auditRetention": 0,
       "toolNamespace": "bus"
     }
   }]
@@ -64,23 +64,24 @@ Options:
 ```
 
 If you do not pass `aliases`, register them at runtime with `bus_alias`. To obtain session IDs:
-`opencode api get /api/session`.
+`opencode api get /api/session`. The sender is always the calling session: there is no `from` argument, caller-less sends fail closed, and the deprecated `self` option is ignored. `aliases` only applies while the active named bus has no stored members yet. Tool names follow `toolNamespace` (`bus_send`, … by default). `auditRetention` defaults to `0` (keep everything); a positive value prunes the oldest audit entries beyond that count. `requireEnvelope: true` rejects prompts that are not valid bus envelopes instead of wrapping them.
 
 ## Tools
 
 | Tool | Use |
 |---|---|
-| `bus_send` | Send a message with an envelope; `steer: true` only for corrections/alerts |
-| `bus_read` | Read messages already delivered to a session (on demand) |
-| `bus_inbox` | List sent messages not yet delivered (on demand, no polling) |
+| `bus_send` | Send a message with an envelope (sender = calling session; `steer: true` only for `CORRECCIÓN`/`ALERT`, rejected otherwise) |
+| `bus_read` | Read the full text of bus messages already delivered to a session (alias must exist; `limit` 1–100, default 8) |
+| `bus_inbox` | List messages in the plugin's persisted pending registry, not yet delivered (on demand, no polling) |
 | `bus_directory` | List aliases and sessions in the project |
 | `bus_alias` | Register alias → session ID (persistent) |
-| `bus_disconnect` | Disconnect an alias from the active bus (or from `bus` if provided) |
+| `bus_disconnect` | Disconnect an alias from the active bus (or from `bus` if provided); fails if the alias is absent |
 | `bus_status` | Healthcheck: active, aliases, counters, pending and configuration |
 | `bus_audit` | Show deliveries captured by the plugin |
 | `bus_connect` | Connect a session to a named shared bus with alias and role |
-| `bus_use` | Select the active bus for this project |
+| `bus_use` | Select the active bus for this project (fails without changes if the bus does not exist) |
 | `bus_buses` | List named buses and their members |
+| `bus_create` | Create an empty named bus (does not activate it) |
 | `bus_setup` | Register an alias from a `sessionID` (or a cached index), alias and role |
 
 The plugin also registers the `agent-bus` skill (`autoinvoke: false`, load it with `@agent-bus`)
@@ -124,10 +125,9 @@ Each member connects with an alias and a role:
 /bus-connect my-team lead lead
 ```
 
-The tools `bus.connect`, `bus.use` and `bus.buses` are also available. The **active bus** is stored
+The tools `bus.create`, `bus.connect`, `bus.use`, `bus.buses` and `bus.disconnect` (with `bus`) manage membership. The **active bus** is stored
 per project; bus members are stored globally, so another project can call `bus.use("my-team")` and
-talk to the same aliases. Counters and audit stay separated per project. Legacy entries without a
-prefix remain historical and are not migrated automatically.
+talk to the same aliases. Counters and audit stay separated per project. Legacy per-project entries written under the old key format are still read as a fallback and merged into audits; new writes use a hashed key derived from the full canonical project directory, so directories differing only in punctuation no longer collide. Membership is per bus: the same session can belong to several buses under different aliases, and moving a session means registering it in the new bus and disconnecting it from the old one with `bus.disconnect` + `bus`. `/bus-setup` shows the active bus in its title, lets you switch the active bus, and asks for the target bus when adding a session.
 
 ## Message
 
@@ -163,9 +163,7 @@ npm run typecheck
 npm test
 ```
 
-Requires `@opencode/plugin` 2.4.1. The pending inbox API is not exposed in the plugin SDK:
-`bus_read` reads the transcript (delivered messages); to drain the inbox use the HTTP API
-`DELETE /api/session/{id}/inbox/{inboxID}`.
+Requires `@opencode/plugin` 2.4.1. The pending server inbox is not exposed in the plugin SDK: `bus_read` returns the full text of delivered bus messages from the transcript (default last 8, `limit` clamped to 1–100), and `bus_inbox` lists the plugin's own persisted pending registry (recovered on restart), not the server inbox; to drain the server inbox use the HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`. With `requireEnvelope: true`, prompts that are not valid bus envelopes are rejected instead of being wrapped, and a locally composed envelope must carry the composing session as `FROM`. Shared-state mutations are serialized in-process; the storage API offers no cross-process atomicity, so no cross-process guarantee is made.
 
 
 ## Troubleshooting
@@ -180,6 +178,5 @@ Requires `@opencode/plugin` 2.4.1. The pending inbox API is not exposed in the p
   Wait a moment and retry.
 - **`rpc.unavailable: agentbus` in the TUI** — the RPC is registered per location. Add the plugin to `~/.config/opencode/opencode.jsonc` (applies to every project) or to the project's `opencode.json(c)` — `cli.json` only loads the TUI part — and restart. An HTTP call without `location[directory]` also returns `rpc.unavailable`; that is expected.
 
-The lockfile uses `overrides` to pin `glob` and `minimatch` to patched versions while
-`@opencode/util` 2.4.1 still requests vulnerable ranges. `npm audit` reports 0 vulnerabilities.
+The lockfile uses `overrides` to pin `glob`, `minimatch`, `cross-spawn` and `tar` to patched versions while transitive ranges in the tree still request vulnerable ones. `npm audit` reports 0 vulnerabilities.
 Overrides apply to this repo; npm consumers resolve their own dependency tree.

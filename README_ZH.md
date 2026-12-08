@@ -43,7 +43,6 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
   "plugins": [{
     "package": "opencode-agentbus",
     "options": {
-      "self": "lead",
       "aliases": {
         "lead": "ses_...",
         "beam": "ses_...",
@@ -55,29 +54,31 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
       "registerSkill": true,
       "registerCommands": true,
       "audit": true,
+      "auditRetention": 0,
       "toolNamespace": "bus"
     }
   }]
 }
 ```
 
-如果没有传入 `aliases`，可用 `bus_alias` 热注册。获取 ID 的方法：`opencode api get /api/session`。
+如果没有传入 `aliases`，可用 `bus_alias` 热注册。获取 ID 的方法：`opencode api get /api/session`。发送者始终是调用会话：没有 `from` 参数，无会话的发送会失败关闭，已弃用的 `self` 选项会被忽略。`aliases` 仅在当前总线尚无已存成员时生效。工具名称遵循 `toolNamespace`（默认 `bus_send` 等）。`auditRetention` 默认是 `0`（保留全部）；正数会修剪超出该数量的最旧审计条目。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝，而不是被包装。
 
 ## 工具
 
 | 工具 | 用途 |
 |---|---|
-| `bus_send` | 发送带信封的消息；`steer: true` 仅用于纠正/告警 |
-| `bus_read` | 读取会话中已投递的消息（按需） |
-| `bus_inbox` | 列出已发送但尚未投递的消息（按需，不轮询） |
+| `bus_send` | 发送带信封的消息（发送者=调用会话；`steer: true` 仅限 `CORRECCIÓN`/`ALERT`，其他类型会被拒绝） |
+| `bus_read` | 读取会话中已投递的总线消息全文（别名必须存在；`limit` 1–100，默认 8） |
+| `bus_inbox` | 列出插件持久化待处理登记中尚未投递的消息（按需，不轮询） |
 | `bus_directory` | 列出项目中的别名和会话 |
 | `bus_alias` | 注册别名 → session ID（持久化） |
-| `bus_disconnect` | 从当前总线（或指定的 `bus`）断开某个别名 |
+| `bus_disconnect` | 从当前总线（或指定的 `bus`）断开某个别名；别名不存在时失败 |
 | `bus_status` | 健康检查：当前状态、别名、计数器、待处理项和配置 |
 | `bus_audit` | 查看插件捕获的投递记录 |
 | `bus_connect` | 将会话连接到具名共享总线，指定别名和角色 |
-| `bus_use` | 选择本项目的当前总线 |
+| `bus_use` | 选择本项目的当前总线（总线不存在时失败且不改变当前状态） |
 | `bus_buses` | 列出具名总线及其成员 |
+| `bus_create` | 创建一个空的具名总线（不会激活它） |
 | `bus_setup` | 用 `sessionID`（或缓存索引）、别名和角色注册别名 |
 
 它还会注册 skill `agent-bus`（`autoinvoke: false`，通过 `@agent-bus` 加载），并且在每个会话的上下文中**只注入一次**规则。唯一的 slash 命令是 `/bus-connect`、`/bus-setup` 和 `/bus-report`。不要在项目的 skills 中重复该协议：插件是传输的来源，仓库中的决策文件是协议的来源。
@@ -110,7 +111,7 @@ opencode api post '/api/rpc/agentbus/report?location[directory]=/ruta/del/proyec
 /bus-connect team lead lead
 ```
 
-还有 `bus.connect`、`bus.use` 和 `bus.buses` 工具。**当前总线**按项目保存；各总线的成员则全局保存，因此其他项目可以执行 `bus.use("team")` 并与相同的别名通信。计数器和审计仍按项目分开。旧的无前缀条目保留为历史记录，不会自动迁移。
+还有 `bus.create`、`bus.connect`、`bus.use`、`bus.buses` 和带 `bus` 的 `bus.disconnect` 工具用于管理成员资格。**当前总线**按项目保存；各总线的成员则全局保存，因此其他项目可以执行 `bus.use("team")` 并与相同的别名通信。计数器和审计仍按项目分开。旧密钥格式按项目保存的条目仍会被读取为回退并合并到审计中；新的写入使用完整规范目录的哈希密钥，因此仅标点不同的目录不再冲突。成员资格按总线划分：同一会话可以用不同别名属于多个总线；迁移会话就是在新总线注册它，并用 `bus.disconnect` 加 `bus` 从旧总线断开。`/bus-setup` 会在标题显示当前总线，可切换当前总线，并会在添加会话时询问目标总线。
 
 ## 消息
 
@@ -145,7 +146,7 @@ npm run typecheck
 npm test
 ```
 
-需要 `@opencode/plugin` 2.4.1。待处理收件箱的 API 未在插件 SDK 中暴露：`bus_read` 读取的是转录记录（已投递的消息）；要清空收件箱，请使用 HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`。
+需要 `@opencode/plugin` 2.4.1。服务端待处理收件箱未在插件 SDK 中暴露：`bus_read` 从转录记录返回已投递总线消息的全文（默认最近 8 条，`limit` 限制在 1–100），`bus_inbox` 列出的是插件自身的持久化待处理登记（重启后恢复），不是服务端收件箱；要清空服务端收件箱，请使用 HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝而不是被包装，本地组成的信封其 `FROM` 必须是组成该消息的会话。共享状态的变更在进程内串行化；存储 API 不提供跨进程原子性，因此不做跨进程保证。
 
 
 ## 故障排查
@@ -158,6 +159,4 @@ npm test
 - **服务刚启动就出现 `RPC is unavailable: agentbus`** — 插件是异步加载的。稍等片刻后重试。
 - **TUI 中出现 `rpc.unavailable: agentbus`** — RPC 按位置注册。请把插件加入 `~/.config/opencode/opencode.jsonc`（对所有项目生效）或项目的 `opencode.json(c)`（`cli.json` 只加载 TUI 部分），然后重启。HTTP 查询不带 `location[directory]` 时也会返回 `rpc.unavailable`，这是正常现象。
 
-lockfile 使用 `overrides` 将 `glob` 和 `minimatch` 固定到已修复版本，因为 `@opencode/util` 2.4.1
-仍请求存在漏洞的版本范围。`npm audit` 报告 0 个漏洞。overrides 仅对本仓库生效；从 npm 安装的
-用户会自行解析依赖树。
+lockfile 使用 `overrides` 将 `glob`、`minimatch`、`cross-spawn` 和 `tar` 固定到已修复版本，因为依赖树中的传递范围仍会请求存在漏洞的版本。`npm audit` 报告 0 个漏洞。overrides 仅对本仓库生效；从 npm 安装的用户会自行解析依赖树。

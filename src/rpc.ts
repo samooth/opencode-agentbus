@@ -17,8 +17,30 @@ const sessionSchema = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
+    parentID: { type: "string" },
   },
   required: ["id", "title"],
+  additionalProperties: false,
+};
+
+/** Error de validación devuelto con `context.error`: el cliente recibe type/message/data, no un rpc.internal genérico. */
+const validationErrorSchema = {
+  type: "object",
+  properties: {
+    code: { type: "string" },
+  },
+  required: ["code"],
+  additionalProperties: false,
+};
+
+const busSummarySchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    active: { type: "boolean" },
+    members: { type: "array", items: aliasSchema },
+  },
+  required: ["name", "active", "members"],
   additionalProperties: false,
 };
 
@@ -50,8 +72,8 @@ export const AgentBus = Rpc.define({
           directory: { type: "string" },
           currentBus: { type: "string" },
           delivery: { type: "string" },
-          self: { type: "string" },
           aliases: { type: "array", items: aliasSchema },
+          buses: { type: "array", items: busSummarySchema },
           sessions: { type: "array", items: sessionSchema },
           counters: {
             type: "object",
@@ -65,7 +87,7 @@ export const AgentBus = Rpc.define({
             additionalProperties: false,
           },
         },
-        required: ["directory", "currentBus", "delivery", "self", "aliases", "sessions", "counters"],
+        required: ["directory", "currentBus", "delivery", "aliases", "buses", "sessions", "counters"],
         additionalProperties: false,
       },
     },
@@ -76,6 +98,7 @@ export const AgentBus = Rpc.define({
           alias: { type: "string" },
           sessionID: { type: "string" },
           role: { type: "string" },
+          bus: { type: "string" },
         },
         required: ["alias", "sessionID", "role"],
         additionalProperties: false,
@@ -85,6 +108,32 @@ export const AgentBus = Rpc.define({
         properties: { ok: { type: "boolean" } },
         required: ["ok"],
         additionalProperties: false,
+      },
+      errors: {
+        invalid_alias: validationErrorSchema,
+        invalid_session: validationErrorSchema,
+        invalid_role: validationErrorSchema,
+        invalid_bus: validationErrorSchema,
+      },
+    },
+    use: {
+      input: {
+        type: "object",
+        properties: {
+          bus: { type: "string" },
+        },
+        required: ["bus"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+      errors: {
+        invalid_bus: validationErrorSchema,
+        unknown_bus: validationErrorSchema,
       },
     },
     disconnect: {
@@ -102,6 +151,10 @@ export const AgentBus = Rpc.define({
         properties: { ok: { type: "boolean" } },
         required: ["ok"],
         additionalProperties: false,
+      },
+      errors: {
+        invalid_alias: validationErrorSchema,
+        invalid_bus: validationErrorSchema,
       },
     },
     audit: {

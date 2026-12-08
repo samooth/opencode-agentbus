@@ -8,7 +8,7 @@ paralelo **sin que el humano haga de cartero** y sin interrumpirlo salvo fail-cl
 ## 1. Transporte
 
 El bus usa la API de OpenCode (`session.prompt`) para entregar prompts a otras sesiones. El plugin
-registra las herramientas `bus_*`; el API es transporte, **no fuente de verdad**. Los acuerdos se
+registra las herramientas de mensajería según `toolNamespace` (`bus_*` por defecto, incluidas `bus_create`/`bus_use` para gestionar buses); el API es transporte, **no fuente de verdad**. Los acuerdos se
 escriben en el archivo de decisiones del proyecto (por ejemplo `FEEDBACK.md` o `DECISIONS.md`).
 
 ## 2. Sobre obligatorio
@@ -24,7 +24,7 @@ Todo mensaje empieza por una línea con el nombre de quien habla:
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. (al parsear también se acepta `CORRECCION` sin acento). El sobre se valida estrictamente (asunto en una sola línea, sin inyección de cabecera en nombres ni IDs, firma final coincidente con `FROM`); con `requireEnvelope`, los sobres mal formados se rechazan en lugar de reescribirse o reatribuirse.
 
 ## 3. Entrega
 
@@ -32,7 +32,7 @@ Todo mensaje empieza por una línea con el nombre de quien habla:
   termina su trabajo actual.
 - `steer`: interrumpe el trabajo en curso. Solo para `CORRECCIÓN` y `ALERT`.
 
-La herramienta `bus_send` acepta `steer: true` para elegir prioridad.
+La herramienta `bus_send` acepta `steer: true` para elegir prioridad; lo rechaza en otros tipos en lugar de degradarlo en silencio, y `defaultDelivery: "steer"` tampoco impone prioridad a tipos no prioritarios. El remitente es siempre la sesión que llama: no existe argumento `from`.
 
 ## 4. Reglas
 
@@ -60,5 +60,4 @@ Cada agente mantiene su propia cola (por ejemplo `docs/LEAD_QUEUE.md`) con ítem
 
 ## 6. Historial y auditoría
 
-El plugin guarda los eventos `session.inbox.delivered` en su almacenamiento (`bus_audit`). El buzón
-se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo.
+El plugin pre-registra los metadatos y el registro pendiente de cada mensaje antes de admitirlo, guarda los eventos `session.inbox.delivered` indexados por ID de buzón (idempotente: una reentrega nunca cuenta dos veces) y persiste los pendientes, que se recuperan al reiniciar; los fallos se registran y guardan en `audit-errors/` en lugar de tragarse. `bus_audit` muestra esas entregas. El buzón del servidor se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo. Por defecto el historial se conserva entero; la opción `auditRetention` (0 = sin límite) poda las entregas más antiguas más allá del conteo configurado.

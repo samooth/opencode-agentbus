@@ -1,13 +1,23 @@
 import { Plugin, Skill } from "@opencode/plugin";
 import { AgentBus } from "./rpc.js";
 import { fileURLToPath } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import {
   ANTI_POLLING_RULE,
   envelope,
-  isBusMessage,
-  parseHeader,
+  isMessageType,
+  isSteerType,
+  isValidAliasName,
+  isValidBusName,
+  isValidRoleName,
+  isValidSessionID,
+  parseEnvelope,
   sortAuditEntries,
 } from "./protocol.js";
+
+export const PLUGIN_VERSION = "0.2.0";
 
 interface PendingMessage {
   id: string;
@@ -22,8 +32,9 @@ interface PendingMessage {
 type Delivery = "queue" | "steer";
 
 interface BusOptions {
-  aliases?: Record<string, string>;
+  /** @deprecated Ignorado: el remitente siempre es la sesión que llama, nunca la configuración. */
   self?: string;
+  aliases?: Record<string, string>;
   defaultDelivery?: Delivery;
   injectInstructions?: boolean;
   registerSkill?: boolean;
@@ -31,101 +42,397 @@ interface BusOptions {
   requireEnvelope?: boolean;
   audit?: boolean;
   toolNamespace?: string;
+  /** Si es > 0, conserva como máximo ese número de entregas auditadas (las más recientes). 0 = sin poda. */
+  auditRetention?: number;
 }
 
-const DEFAULTS: Required<Omit<BusOptions, "aliases">> = {
-  self: "lead",
-  defaultDelivery: "queue",
-  injectInstructions: true,
-  registerSkill: true,
-  registerCommands: true,
-  requireEnvelope: false,
-  audit: true,
-  toolNamespace: "bus",
-};
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
 
-const RULES = `AGENT BUS (plugin opencode-agentbus) — SOLO transporte; la fuente de verdad es el archivo de decisiones del proyecto. Usa bus_* para hablar con otros agentes (no reenvíes prompts por el humano). Sobre: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. Un mensaje = un asunto; confirma con REPORT + replyTo; mal enrutado → CORRECCIÓN con supersedes y steer. ${ANTI_POLLING_RULE} No cambies modelos por rate limit sin permiso.`;
+const nullProto = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
+/**
+ * Serializa mutaciones por clave dentro de este proceso (contadores, buses
+ * con nombre). El storage de OpenCode no expone operaciones atómicas
+ * multi-proceso: estos locks eliminan las pérdidas entre instancias del
+ * mismo proceso y las lecturas frescas bajo demanda cubren el resto de
+ * casos visibles; no se promete atomicidad entre procesos.
+ */
+const lockTails = new Map<string, Promise<void>>();
+function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = lockTails.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail: Promise<void> = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  lockTails.set(key, tail);
+  void tail.then(() => {
+    if (lockTails.get(key) === tail) lockTails.delete(key);
+  });
+  return run;
+}
+
+/** Clave de proyecto nueva: hash del directorio canónico completo (sin truncar ni perder puntuación). */
+export function projectKeyFor(directory: string): string {
+  let canonical: string;
+  try {
+    canonical = realpathSync.native(directory);
+  } catch {
+    canonical = path.resolve(directory);
+  }
+  if (process.platform === "win32") canonical = canonical.toLowerCase();
+  return `p_${createHash("sha256").update(canonical).digest("hex")}`;
+}
+
+/** Clave legada (pre-fix) para leer el estado ya guardado sin perder historial. */
+export function legacyProjectKeyFor(directory: string): string {
+  return directory.replace(/[^A-Za-z0-9]/g, "_").slice(-80) || "root";
+}
 
 function asOptions(raw: unknown): BusOptions {
   return (raw && typeof raw === "object" ? raw : {}) as BusOptions;
 }
 
-function isSessionID(value: string): boolean {
-  return value.startsWith("ses_");
+function flag(raw: boolean | undefined, fallback: boolean): boolean {
+  return raw === undefined ? fallback : Boolean(raw);
+}
+
+function buildRules(ns: string): string {
+  const antiPolling = ANTI_POLLING_RULE.replace("bus_read", `${ns}_read`);
+  return (
+    `AGENT BUS (plugin opencode-agentbus) — SOLO transporte; la fuente de verdad es el archivo de decisiones del proyecto. ` +
+    `Usa ${ns}_* para hablar con otros agentes (${ns}_send para enviar); no reenvíes prompts por el humano. ` +
+    `Sobre: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. Un mensaje = un asunto; ` +
+    `confirma con REPORT + replyTo; mal enrutado → CORRECCIÓN con supersedes y steer ` +
+    `(steer solo para CORRECCIÓN y ALERT). ${antiPolling} No cambies modelos por rate limit sin permiso.`
+  );
+}
+
+type Member = { sessionID: string; role: string };
+type Members = Record<string, Member>;
+
+function sanitizeMembers(raw: unknown): Members | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Members = nullProto<Member>();
+  for (const [alias, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!hasOwn(raw, alias) || !isValidAliasName(alias)) continue;
+    if (!value || typeof value !== "object") continue;
+    const member = value as { sessionID?: unknown; role?: unknown };
+    if (!isValidSessionID(member.sessionID)) continue;
+    out[alias] = {
+      sessionID: member.sessionID,
+      role: isValidRoleName(member.role) ? member.role : "dev",
+    };
+  }
+  return out;
+}
+
+function sanitizeStringMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = nullProto<string>();
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+interface SessionSummary {
+  id: string;
+  title: string;
+  parentID?: string;
+}
+
+function toSessionSummaries(raw: unknown): SessionSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SessionSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const s = item as { id?: unknown; title?: unknown; parentID?: unknown };
+    if (typeof s.id !== "string" || !s.id) continue;
+    out.push({
+      id: s.id,
+      title: typeof s.title === "string" ? s.title : "",
+      ...(typeof s.parentID === "string" && s.parentID ? { parentID: s.parentID } : {}),
+    });
+  }
+  // Orden estable: por título y luego por id, para que los índices cacheados no cambien entre llamadas.
+  out.sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()) || a.id.localeCompare(b.id));
+  return out;
 }
 
 export default Plugin.define({
   id: "agentbus",
   async setup(ctx) {
-    const options = { ...DEFAULTS, ...asOptions(ctx.options) };
-    const projectKey = ctx.location.directory.replace(/[^A-Za-z0-9]/g, "_").slice(-80) || "root";
+    const rawOptions = asOptions(ctx.options);
+    const options: Required<Omit<BusOptions, "aliases" | "self">> & Pick<BusOptions, "aliases"> = {
+      aliases: rawOptions.aliases,
+      defaultDelivery:
+        rawOptions.defaultDelivery === "steer" || rawOptions.defaultDelivery === "queue"
+          ? rawOptions.defaultDelivery
+          : "queue",
+      injectInstructions: flag(rawOptions.injectInstructions, true),
+      registerSkill: flag(rawOptions.registerSkill, true),
+      registerCommands: flag(rawOptions.registerCommands, true),
+      requireEnvelope: flag(rawOptions.requireEnvelope, false),
+      audit: flag(rawOptions.audit, true),
+      toolNamespace:
+        typeof rawOptions.toolNamespace === "string" && /^[A-Za-z][A-Za-z0-9_-]*$/.test(rawOptions.toolNamespace)
+          ? rawOptions.toolNamespace
+          : "bus",
+      auditRetention:
+        typeof rawOptions.auditRetention === "number" &&
+        Number.isFinite(rawOptions.auditRetention) &&
+        rawOptions.auditRetention > 0
+          ? Math.floor(rawOptions.auditRetention)
+          : 0,
+    };
+    const NS = options.toolNamespace;
+    const RULES = buildRules(NS);
+
+    const directory = ctx.location.directory;
+    const projectKey = projectKeyFor(directory);
+    const legacyProjectKey = legacyProjectKeyFor(directory);
     const sk = (key: string): string => `${projectKey}/${key}`;
+    const lsk = (key: string): string => `${legacyProjectKey}/${key}`;
     const gk = (key: string): string => `bus/${key}`;
-    const stored = (await ctx.storage.get(sk("aliases"))) as Record<string, string> | undefined;
-    let aliases: Record<string, string> = { ...(stored ?? {}), ...(options.aliases ?? {}) };
-    const storedRoles = (await ctx.storage.get(sk("roles"))) as Record<string, string> | undefined;
-    let roles: Record<string, string> = { ...(storedRoles ?? {}) };
-    const storedBus = (await ctx.storage.get(sk("currentBus"))) as string | undefined;
-    let currentBus = storedBus ?? "default";
+
+    /** Lee con la clave nueva y, si no existe, con la legada (migración progresiva, sin borrar historial). */
+    const readStored = async (key: string): Promise<unknown> => {
+      const current = await ctx.storage.get(sk(key));
+      if (current !== undefined) return current;
+      return ctx.storage.get(lsk(key));
+    };
+
+    /** Escanea un prefijo en clave nueva + legada, paginando hasta el final y protegiendo cursores repetidos. */
+    const scanStored = async (prefix: string): Promise<Array<{ key: string; value: unknown }>> => {
+      const merged = new Map<string, unknown>();
+      for (const base of [sk(prefix), lsk(prefix)]) {
+        let after: string | undefined;
+        const seenCursors = new Set<string>();
+        for (;;) {
+          const page = await ctx.storage.scan({ prefix: base, after, limit: 200 });
+          for (const entry of page.entries) merged.set(entry.key, entry.value);
+          if (!page.next || seenCursors.has(page.next)) break;
+          seenCursors.add(page.next);
+          after = page.next;
+        }
+      }
+      return [...merged.entries()].map(([key, value]) => ({ key, value }));
+    };
+
+    const removeStored = async (key: string): Promise<void> => {
+      try {
+        await ctx.storage.remove(sk(key));
+      } catch (error) {
+        console.error(`[agentbus] no se pudo borrar ${key}:`, error);
+      }
+    };
+
+    let aliases: Record<string, string> = nullProto<string>();
+    let roles: Record<string, string> = nullProto<string>();
+    const storedAliases = sanitizeStringMap(await readStored("aliases"));
+    if (storedAliases) {
+      for (const [alias, id] of Object.entries(storedAliases)) {
+        if (isValidAliasName(alias) && isValidSessionID(id)) aliases[alias] = id;
+      }
+    }
+    const storedRoles = sanitizeStringMap(await readStored("roles"));
+    if (storedRoles) {
+      for (const [alias, role] of Object.entries(storedRoles)) {
+        if (isValidRoleName(role)) roles[alias] = role;
+      }
+    }
+    const storedBusRaw = await readStored("currentBus");
+    let currentBus = isValidBusName(storedBusRaw) ? storedBusRaw : "default";
+    let currentBusExists = false;
     const pending = new Map<string, PendingMessage>();
 
-    type Member = { sessionID: string; role: string };
-    const readMembers = async (name: string): Promise<Record<string, Member>> =>
-      ((await ctx.storage.get(gk(`buses/${name}`))) as Record<string, Member> | undefined) ?? {};
-    const loadBus = async (name: string): Promise<void> => {
-      const members = await readMembers(name);
-      aliases = Object.fromEntries(Object.entries(members).map(([a, m]) => [a, m.sessionID]));
-      roles = Object.fromEntries(Object.entries(members).map(([a, m]) => [a, m.role]));
-      currentBus = name;
-      await ctx.storage.set(sk("currentBus"), name);
+    const readMembersRaw = async (name: string): Promise<Members | undefined> => {
+      const raw = await ctx.storage.get(gk(`buses/${name}`));
+      if (raw === undefined) return undefined;
+      return sanitizeMembers(raw);
     };
-    if (storedBus) await loadBus(storedBus);
 
-    const setAliasInBus = async (
+    const applyMembers = (members: Members): void => {
+      const nextAliases: Record<string, string> = nullProto<string>();
+      const nextRoles: Record<string, string> = nullProto<string>();
+      for (const [alias, member] of Object.entries(members)) {
+        nextAliases[alias] = member.sessionID;
+        nextRoles[alias] = member.role;
+      }
+      aliases = nextAliases;
+      roles = nextRoles;
+    };
+
+    /**
+     * Releé el bus activo desde storage (fuente de verdad si existe) para que
+     * altas/bajas de otras instancias del mismo servidor se vean bajo demanda.
+     * Si el bus con nombre aún no existe, conserva el caché por proyecto.
+     */
+    const refreshCurrentBus = async (): Promise<boolean> => {
+      const members = await readMembersRaw(currentBus);
+      if (!members) {
+        currentBusExists = false;
+        return false;
+      }
+      applyMembers(members);
+      currentBusExists = true;
+      return true;
+    };
+
+    const initialMembers = await readMembersRaw(currentBus);
+    if (initialMembers) {
+      applyMembers(initialMembers);
+      currentBusExists = true;
+    } else if (options.aliases && typeof options.aliases === "object") {
+      // Sin bus con nombre todavía: la configuración aporta alias por proyecto (solo memoria).
+      for (const [alias, id] of Object.entries(options.aliases)) {
+        if (isValidAliasName(alias) && isValidSessionID(id)) aliases[alias] = id;
+      }
+    }
+
+    const persistProjectAliases = async (): Promise<void> => {
+      await ctx.storage.set(sk("aliases"), { ...aliases });
+      await ctx.storage.set(sk("roles"), { ...roles });
+    };
+
+    const registerAliasInBus = async (
       name: string,
       alias: string,
       sessionID: string,
       role: string,
+      activate = false,
     ): Promise<void> => {
-      const members = await readMembers(name);
-      members[alias] = { sessionID, role };
-      await ctx.storage.set(gk(`buses/${name}`), members);
+      await withLock(gk(`buses/${name}`), async () => {
+        let members = await readMembersRaw(name);
+        if (!members) {
+          members = nullProto<Member>();
+          if (name === currentBus) {
+            // Primer registro en un bus aún inexistente: siembra desde el caché por proyecto.
+            for (const [existing, id] of Object.entries(aliases)) {
+              members[existing] = { sessionID: id, role: roles[existing] ?? "dev" };
+            }
+          }
+        }
+        members[alias] = { sessionID, role };
+        await ctx.storage.set(gk(`buses/${name}`), members);
+        if (name === currentBus || activate) {
+          applyMembers(members);
+          currentBusExists = true;
+          if (activate) {
+            currentBus = name;
+            await ctx.storage.set(sk("currentBus"), name);
+          }
+          await persistProjectAliases();
+        }
+      });
     };
 
-    const disconnectAlias = async (name: string, alias: string): Promise<void> => {
-      const members = await readMembers(name);
-      delete members[alias];
-      await ctx.storage.set(gk(`buses/${name}`), members);
-      if (name === currentBus) {
-        aliases = { ...aliases };
-        roles = { ...roles };
-        delete aliases[alias];
-        delete roles[alias];
-        await ctx.storage.set(sk("aliases"), aliases);
-        await ctx.storage.set(sk("roles"), roles);
-      }
+    /** Devuelve `true` solo si el alias existía y se eliminó. */
+    const disconnectAlias = async (name: string, alias: string): Promise<boolean> => {
+      return withLock(gk(`buses/${name}`), async () => {
+        const members = await readMembersRaw(name);
+        if (!members || !hasOwn(members, alias)) return false;
+        delete members[alias];
+        await ctx.storage.set(gk(`buses/${name}`), members);
+        if (name === currentBus) {
+          applyMembers(members);
+          await persistProjectAliases();
+        }
+        return true;
+      });
     };
 
-    const read = async (key: string): Promise<number> => {
-      const value = await ctx.storage.get(sk(key));
-      return typeof value === "number" ? value : 0;
+    /** Activa un bus solo si existe en storage; en caso contrario no toca el estado. */
+    const loadBus = async (name: string): Promise<boolean> => {
+      return withLock(gk(`buses/${name}`), async () => {
+        const members = await readMembersRaw(name);
+        if (!members) return false;
+        applyMembers(members);
+        currentBus = name;
+        currentBusExists = true;
+        await ctx.storage.set(sk("currentBus"), name);
+        return true;
+      });
     };
 
-    const auditEntries = async (limit: number) => {
-      // `scan` no soporta orden inverso: paginamos hasta el final para no quedarnos
-      // solo con las entradas más antiguas cuando hay más de 200 entregas.
-      const entries: Array<{ key: string; value: unknown }> = [];
+    /** Crea un bus vacío si no existe; nunca borra miembros de un bus ya creado. Devuelve true si lo creó. */
+    const createBus = async (name: string): Promise<boolean> => {
+      return withLock(gk(`buses/${name}`), async () => {
+        const existing = await readMembersRaw(name);
+        if (existing) return false;
+        await ctx.storage.set(gk(`buses/${name}`), nullProto<Member>());
+        return true;
+      });
+    };
+
+    /** Todos los buses con nombre y sus miembros (ordenados), incluido el activo aunque aún no tenga registro. */
+    const listBuses = async (): Promise<Array<{ name: string; members: Array<{ alias: string; sessionID: string; role: string }> }>> => {
+      const prefix = gk("buses/");
+      const out: Array<{ name: string; members: Array<{ alias: string; sessionID: string; role: string }> }> = [];
+      const seen = new Set<string>();
       let after: string | undefined;
-      for (let pageNo = 0; pageNo < 50; pageNo += 1) {
-        const page = await ctx.storage.scan({
-          prefix: sk("delivered/"),
-          after,
-          limit: 200,
-        });
-        entries.push(...page.entries);
-        if (!page.next) break;
+      const seenCursors = new Set<string>();
+      for (;;) {
+        const page = await ctx.storage.scan({ prefix, after, limit: 100 });
+        for (const entry of page.entries) {
+          const name = entry.key.slice(prefix.length);
+          if (!name || seen.has(name)) continue;
+          seen.add(name);
+          const members = sanitizeMembers(entry.value) ?? nullProto<Member>();
+          out.push({
+            name,
+            members: Object.entries(members)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([alias, m]) => ({ alias, sessionID: m.sessionID, role: m.role })),
+          });
+        }
+        if (!page.next || seenCursors.has(page.next)) break;
+        seenCursors.add(page.next);
         after = page.next;
       }
+      if (!seen.has(currentBus)) {
+        out.push({
+          name: currentBus,
+          members: Object.entries(aliases)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([alias, sessionID]) => ({ alias, sessionID, role: hasOwn(roles, alias) ? roles[alias] : "dev" })),
+        });
+      }
+      out.sort((a, b) => a.name.localeCompare(b.name));
+      return out;
+    };
+
+    const validateRegistration = (
+      alias: unknown,
+      sessionID: unknown,
+      role?: unknown,
+    ): "invalid_alias" | "invalid_session" | "invalid_role" | undefined => {
+      if (!isValidAliasName(alias)) return "invalid_alias";
+      if (!isValidSessionID(sessionID)) return "invalid_session";
+      if (role !== undefined && !isValidRoleName(role)) return "invalid_role";
+      return undefined;
+    };
+
+    const readCounter = async (key: string): Promise<number> => {
+      const value = await readStored(key);
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+    };
+
+    const bump = async (key: string): Promise<number> => {
+      return withLock(`counter:${sk(key)}`, async () => {
+        const next = (await readCounter(key)) + 1;
+        await ctx.storage.set(sk(key), next);
+        return next;
+      });
+    };
+
+    const scanAuditRaw = async (): Promise<Array<{ key: string; value: unknown }>> =>
+      scanStored("delivered/");
+
+    const auditEntries = async (limit: number) => {
+      const entries = await scanAuditRaw();
       return sortAuditEntries(entries, limit).map((entry) => {
         const value =
           entry.value && typeof entry.value === "object"
@@ -145,20 +452,131 @@ export default Plugin.define({
       });
     };
 
+    const pruneDelivered = async (): Promise<void> => {
+      if (options.auditRetention <= 0) return;
+      const entries = await scanAuditRaw();
+      if (entries.length <= options.auditRetention) return;
+      const sorted = [...entries].sort((a, b) => {
+        const at = (e: { value: unknown }) =>
+          e.value && typeof e.value === "object" && typeof (e.value as { at?: unknown }).at === "string"
+            ? (e.value as { at: string }).at
+            : "";
+        return at(a).localeCompare(at(b)) || a.key.localeCompare(b.key);
+      });
+      const excess = sorted.slice(0, entries.length - options.auditRetention);
+      for (const entry of excess) {
+        try {
+          await ctx.storage.remove(entry.key);
+        } catch (error) {
+          console.error(`[agentbus] no se pudo podar la entrega ${entry.key}:`, error);
+        }
+      }
+    };
+
+    const parsePendingValue = (value: unknown, fallbackInboxID: string): PendingMessage | undefined => {
+      if (!value || typeof value !== "object") return undefined;
+      const v = value as Record<string, unknown>;
+      const str = (k: string) => (typeof v[k] === "string" ? (v[k] as string) : "");
+      return {
+        id: str("id") || fallbackInboxID,
+        from: str("from"),
+        to: str("to"),
+        type: str("type"),
+        subject: str("subject"),
+        inboxID: typeof v.inboxID === "string" ? v.inboxID : fallbackInboxID,
+        at: str("at"),
+      };
+    };
+
+    /** Carga pendientes persistidos y elimina los ya entregados/cancelados. */
+    const loadPersistedPending = async (): Promise<void> => {
+      const entries = await scanStored("pending/");
+      for (const entry of entries) {
+        const marker = "pending/";
+        const inboxID = entry.key.slice(entry.key.indexOf(marker) + marker.length);
+        if (!inboxID || pending.has(inboxID)) continue;
+        const parsed = parsePendingValue(entry.value, inboxID);
+        if (parsed) pending.set(inboxID, parsed);
+      }
+      for (const inboxID of [...pending.keys()]) {
+        const delivered = await ctx.storage.get(sk(`delivered/${inboxID}`));
+        const cancelled = await ctx.storage.get(sk(`cancelled/${inboxID}`));
+        if (delivered !== undefined || cancelled !== undefined) {
+          pending.delete(inboxID);
+          await removeStored(`pending/${inboxID}`);
+        }
+      }
+    };
+
+    /** Recupera en el arranque pendientes desde `sent/` que nunca llegaron a terminal. */
+    const recoverPendingFromSent = async (): Promise<void> => {
+      const sent = await scanStored("sent/");
+      for (const entry of sent) {
+        if (!entry.value || typeof entry.value !== "object") continue;
+        const v = entry.value as Record<string, unknown>;
+        if (typeof v.inboxID !== "string" || !v.inboxID || v.failed === true) continue;
+        if (pending.has(v.inboxID)) continue;
+        const delivered = await ctx.storage.get(sk(`delivered/${v.inboxID}`));
+        const cancelled = await ctx.storage.get(sk(`cancelled/${v.inboxID}`));
+        if (delivered !== undefined || cancelled !== undefined) continue;
+        const parsed = parsePendingValue(entry.value, v.inboxID);
+        if (parsed) pending.set(v.inboxID, parsed);
+      }
+    };
+
+    const findSentByInbox = async (inboxID: string): Promise<Record<string, unknown> | undefined> => {
+      const sent = await scanStored("sent/");
+      for (const entry of sent) {
+        if (entry.value && typeof entry.value === "object") {
+          const v = entry.value as Record<string, unknown>;
+          if (v.inboxID === inboxID) return v;
+        }
+      }
+      return undefined;
+    };
+
+    const cacheSessions = async (sessions: SessionSummary[]): Promise<void> => {
+      try {
+        await ctx.storage.set(
+          sk("wizard/sessions"),
+          sessions.map((s, index) => ({
+            index,
+            id: s.id,
+            title: s.title,
+            ...(s.parentID ? { parentID: s.parentID } : {}),
+          })),
+        );
+      } catch (error) {
+        console.error("[agentbus] no se pudo cachear la lista de sesiones:", error);
+      }
+    };
+
+    const listSessions = async (): Promise<SessionSummary[]> => {
+      const page = await ctx.session.list({ directory, limit: 100 });
+      const sessions = toSessionSummaries((page as { data?: unknown })?.data ?? []);
+      await cacheSessions(sessions);
+      return sessions;
+    };
+
     const reportText = async (format: "md" | "json"): Promise<string> => {
-      const data = {
-        project: ctx.location.directory,
-        currentBus,
-        schemaHash: "agentbus-0.1.0",
-        aliases: Object.entries(aliases).map(([alias, id]) => ({
+      await refreshCurrentBus();
+      await loadPersistedPending();
+      const aliasRows = Object.entries(aliases)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([alias, id]) => ({
           alias,
           sessionID: id,
-          role: roles[alias] ?? "dev",
-        })),
+          role: hasOwn(roles, alias) ? roles[alias] : "dev",
+        }));
+      const data = {
+        project: directory,
+        currentBus,
+        schemaVersion: PLUGIN_VERSION,
+        aliases: aliasRows,
         counters: {
-          sent: await read("stats/sent"),
-          delivered: await read("stats/delivered"),
-          reads: await read("stats/read"),
+          sent: await readCounter("stats/sent"),
+          delivered: await readCounter("stats/delivered"),
+          reads: await readCounter("stats/read"),
           pending: pending.size,
         },
         audit: await auditEntries(20),
@@ -169,6 +587,7 @@ export default Plugin.define({
         "",
         `Proyecto: \`${data.project}\``,
         `Bus activo: **${data.currentBus}**`,
+        `Versión de esquema: **${data.schemaVersion}**`,
         "",
         "## Alias y roles",
         ...data.aliases.map((a) => `- **${a.alias}** (${a.role}) → \`${a.sessionID}\``),
@@ -188,42 +607,74 @@ export default Plugin.define({
       return lines.join("\n");
     };
 
-    const bump = async (key: string): Promise<number> => {
-      const current = (await ctx.storage.get(sk(key))) as number | undefined;
-      const next = (typeof current === "number" ? current : 0) + 1;
-      await ctx.storage.set(sk(key), next);
-      return next;
-    };
-
     console.log(
       `[agentbus] setup id=agentbus aliases=${Object.keys(aliases).length} ` +
         `delivery=${options.defaultDelivery} skill=${options.registerSkill} ` +
-        `audit=${options.audit} dir=${ctx.location.directory}`,
+        `audit=${options.audit} dir=${directory}`,
     );
 
+    const normalizeTarget = (value: unknown): string =>
+      typeof value === "string" ? (value.startsWith("@") ? value.slice(1) : value) : "";
+
+    /** Alias propio primero (solo valores propios y sesiones válidas); después el sessionID crudo. */
     const resolve = (target: string): string | undefined => {
-      if (isSessionID(target)) return target;
-      return aliases[target];
+      if (hasOwn(aliases, target)) {
+        const id = aliases[target];
+        if (typeof id === "string" && isValidSessionID(id)) return id;
+        return undefined;
+      }
+      return isValidSessionID(target) ? target : undefined;
     };
 
     const aliasOfSession = (sessionID?: string): string | undefined =>
-      sessionID ? Object.entries(aliases).find(([, id]) => id === sessionID)?.[0] : undefined;
+      sessionID
+        ? Object.entries(aliases).find(([alias, id]) => id === sessionID && isValidAliasName(alias))?.[0]
+        : undefined;
 
-    const aliasList = async (): Promise<string> =>
-      Object.entries(aliases)
-        .map(([alias, id]) => `  ${alias} → ${id}`)
-        .join("\n") || "  (sin alias: usa bus_alias para registrar uno)";
+    const aliasList = async (): Promise<string> => {
+      await refreshCurrentBus();
+      return (
+        Object.entries(aliases)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([alias, id]) => `  ${alias} → ${id}`)
+          .join("\n") || "  (sin alias: usa " + `${NS}_alias` + " para registrar uno)"
+      );
+    };
+
+    type ToolResult = { content: string; metadata?: Record<string, unknown> };
+    const toolError = (content: string, error: string, extra: Record<string, unknown> = {}): ToolResult => ({
+      content,
+      metadata: { error, ...extra },
+    });
+
+    const boundedLimit = (
+      value: unknown,
+      fallback: number,
+    ): { limit: number } | { error: string } => {
+      if (value === undefined) return { limit: fallback };
+      if (typeof value !== "number" || !Number.isFinite(value)) return { error: "invalid_limit" };
+      return { limit: Math.max(1, Math.min(100, Math.floor(value))) };
+    };
+
+    let rpcRegistration: any;
+    const emitChanged = async (kind: string): Promise<void> => {
+      try {
+        await rpcRegistration?.events.emit("changed", { kind });
+      } catch (error) {
+        console.error("[agentbus] no se pudo emitir el evento changed:", error);
+      }
+    };
 
     await ctx.tool.transform((editor) => {
       editor.namespace({
-        name: options.toolNamespace,
+        name: NS,
         description: "Mensajería asíncrona entre sesiones de OpenCode",
       });
 
       editor.add({
         name: "send",
         description:
-          "Envía un prompt a otra sesión con sobre [FROM→TO|ID|TYPE]. Por defecto en cola; steer solo para correcciones/alertas.",
+          "Envía un prompt a otra sesión con sobre [FROM→TO|ID|TYPE]. El remitente es siempre la sesión que llama. Por defecto en cola; steer solo para CORRECCIÓN/ALERT.",
         input: {
           type: "object",
           properties: {
@@ -234,84 +685,167 @@ export default Plugin.define({
             },
             subject: { type: "string" },
             body: { type: "string" },
-            from: { type: "string", description: "Alias del remitente (default: alias de la sesión que llama)" },
-            steer: { type: "boolean", description: "Entrega prioritaria (default: false)" },
+            steer: { type: "boolean", description: "Entrega prioritaria (solo CORRECCIÓN/ALERT; default: false)" },
             replyTo: { type: "string", description: "ID del mensaje respondido" },
             supersedes: { type: "string", description: "ID del mensaje inválido que se anula" },
           },
           required: ["to", "type", "subject", "body"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input, context) => {
+        options: { namespace: NS, codemode: true },
+        execute: async (input, context): Promise<ToolResult> => {
           const args = input as {
-            to: string;
-            type: string;
-            subject: string;
-            body: string;
-            from?: string;
-            steer?: boolean;
-            replyTo?: string;
-            supersedes?: string;
+            to: unknown;
+            type: unknown;
+            subject: unknown;
+            body: unknown;
+            steer?: unknown;
+            replyTo?: unknown;
+            supersedes?: unknown;
           };
-          const sessionID = resolve(args.to);
-          if (!sessionID) {
-            return {
-              content: `Alias desconocido: ${args.to}. Aliases:\n${await aliasList()}`,
-              metadata: { error: "unknown_alias" },
-            };
+          const callerSessionID = (context as { sessionID?: unknown } | undefined)?.sessionID;
+          // Fail-closed: sin una sesión real que llama no hay remitente atribuible.
+          if (!isValidSessionID(callerSessionID)) {
+            return toolError(
+              "No se pudo determinar la sesión que llama (sessionID ausente o inválido); el mensaje no se envió.",
+              "missing_session",
+            );
           }
-          // La identidad la da la sesión que llama, no la config global: si no tiene
-          // alias, usamos su sessionID antes que atribuir falsamente el mensaje a lead.
-          const from =
-            args.from ?? aliasOfSession(context.sessionID) ?? context.sessionID ?? options.self;
-          const msg = envelope({
-            from,
-            to: args.to,
-            type: args.type,
-            subject: args.subject,
-            body: args.body,
-            replyTo: args.replyTo,
-            supersedes: args.supersedes,
-          });
-          const delivery: Delivery = args.steer ? "steer" : options.defaultDelivery;
-          // resume:true evita que un mensaje en cola se quede dormido en el inbox de una
-          // sesión inactiva: la entrega se hace y la sesión se despierta.
-          const admission = await ctx.session.prompt({
-            sessionID,
-            text: msg.text,
-            delivery,
-            resume: true,
-          });
-          const inboxID =
-            typeof (admission as { id?: unknown })?.id === "string"
+          const to = normalizeTarget(args.to);
+          if (!to || /[\s|[\]→@\u0000-\u001f]/.test(to)) {
+            return toolError(`Destinatario inválido: ${String(args.to)}`, "invalid_to");
+          }
+          if (!isMessageType(args.type)) {
+            return toolError(`Tipo inválido: ${String(args.type)}`, "invalid_type");
+          }
+          if (typeof args.subject !== "string" || typeof args.body !== "string") {
+            return toolError("subject y body deben ser cadenas.", "invalid_message");
+          }
+          if (args.steer === true && !isSteerType(args.type)) {
+            return toolError(
+              `steer solo está permitido para CORRECCIÓN y ALERT; no para ${args.type}. El mensaje no se envió.`,
+              "steer_not_allowed",
+            );
+          }
+
+          await refreshCurrentBus();
+          // La identidad la da la sesión que llama; jamás un argumento del llamante.
+          const from = aliasOfSession(callerSessionID) ?? callerSessionID;
+          const sessionID = resolve(to);
+          if (!sessionID) {
+            return toolError(`Alias desconocido: ${to}. Aliases:\n${await aliasList()}`, "unknown_alias");
+          }
+
+          let msg;
+          try {
+            msg = envelope({
+              from,
+              to,
+              type: args.type,
+              subject: args.subject,
+              body: args.body,
+              replyTo: typeof args.replyTo === "string" ? args.replyTo : undefined,
+              supersedes: typeof args.supersedes === "string" ? args.supersedes : undefined,
+            });
+          } catch (error) {
+            return toolError(`Mensaje inválido: ${error instanceof Error ? error.message : String(error)}`, "invalid_message");
+          }
+
+          const requested: Delivery =
+            args.steer === true ? "steer" : args.steer === false ? "queue" : options.defaultDelivery;
+          // defaultDelivery nunca puede imponer steer a tipos no prioritarios.
+          const delivery: Delivery = requested === "steer" && isSteerType(args.type) ? "steer" : "queue";
+
+          const at = new Date().toISOString();
+          let inboxID = `msg_${randomUUID().replace(/-/g, "")}`;
+          const meta = { id: msg.id, from, to, type: args.type, subject: args.subject, at };
+          const pendingRecord = { ...meta, inboxID, sessionID };
+          try {
+            // Auditoría pre-registrada antes de admitir: el evento de entrega ya encuentra meta/pending.
+            await ctx.storage.set(sk(`meta/${inboxID}`), meta);
+            await ctx.storage.set(sk(`sent/${msg.id}`), {
+              ...meta,
+              sessionID,
+              delivery,
+              inboxID,
+            });
+            await ctx.storage.set(sk(`pending/${inboxID}`), pendingRecord);
+            pending.set(inboxID, { ...meta, inboxID });
+          } catch (error) {
+            console.error("[agentbus] no se pudo pre-registrar la auditoría; mensaje no enviado:", error);
+            pending.delete(inboxID);
+            return toolError(
+              "No se pudo registrar la auditoría antes del envío; el mensaje no se envió.",
+              "audit_unavailable",
+            );
+          }
+
+          let admission: unknown;
+          try {
+            // resume:true evita que un mensaje en cola se quede dormido en el inbox de una
+            // sesión inactiva: la entrega se hace y la sesión se despierta.
+            admission = await ctx.session.prompt({
+              sessionID: sessionID as never,
+              id: inboxID,
+              text: msg.text,
+              delivery,
+              resume: true,
+              metadata: { agentbus: { id: msg.id, from, to, type: args.type } },
+            });
+          } catch (error) {
+            pending.delete(inboxID);
+            await removeStored(`pending/${inboxID}`);
+            try {
+              await ctx.storage.set(sk(`sent/${msg.id}`), {
+                ...meta,
+                sessionID,
+                delivery,
+                inboxID,
+                failed: true,
+                error: String(error),
+              });
+            } catch (markError) {
+              console.error("[agentbus] no se pudo marcar el envío fallido:", markError);
+            }
+            return toolError(`No se pudo entregar el mensaje: ${String(error)}`, "prompt_failed");
+          }
+
+          const returnedID =
+            admission && typeof admission === "object" && typeof (admission as { id?: unknown }).id === "string"
               ? (admission as { id: string }).id
               : undefined;
-          const at = new Date().toISOString();
-          const meta = {
-            id: msg.id,
-            from,
-            to: args.to,
-            type: args.type,
-            subject: args.subject,
-            at,
-          };
-          await ctx.storage.set(sk(`meta/${inboxID ?? msg.id}`), meta);
-          pending.set(inboxID ?? msg.id, { ...meta, inboxID });
-          await ctx.storage.set(sk(`sent/${msg.id}`), {
-            to: args.to,
-            from,
-            type: args.type,
-            subject: args.subject,
-            delivery,
-            inboxID: inboxID ?? null,
-            at,
-          });
-          await bump("stats/sent");
+          if (returnedID && returnedID !== inboxID) {
+            // El servidor no honró el id propuesto: reconcilia claves con el id devuelto.
+            try {
+              await ctx.storage.set(sk(`meta/${returnedID}`), meta);
+              await ctx.storage.set(sk(`pending/${returnedID}`), { ...pendingRecord, inboxID: returnedID });
+              await ctx.storage.set(sk(`sent/${msg.id}`), { ...meta, sessionID, delivery, inboxID: returnedID });
+              pending.delete(inboxID);
+              pending.set(returnedID, { ...meta, inboxID: returnedID });
+              await removeStored(`pending/${inboxID}`);
+              await removeStored(`meta/${inboxID}`);
+              inboxID = returnedID;
+            } catch (error) {
+              console.error("[agentbus] envío admitido pero reconciliación de auditoría falló:", error);
+              return {
+                content: `enviado ${msg.id} → ${to} (${args.type}, ${delivery}) · inbox ${inboxID}`,
+                metadata: { error: "sent_but_audit_failed", id: msg.id, inboxID },
+              };
+            }
+          }
+
+          try {
+            await bump("stats/sent");
+          } catch (error) {
+            console.error("[agentbus] envío admitido pero bump de stats/sent falló:", error);
+            return {
+              content: `enviado ${msg.id} → ${to} (${args.type}, ${delivery}) · inbox ${inboxID}`,
+              metadata: { error: "sent_but_audit_failed", id: msg.id, inboxID },
+            };
+          }
           return {
-            content:
-              `enviado ${msg.id} → ${args.to} (${args.type}, ${delivery})` +
-              (inboxID ? ` · inbox ${inboxID}` : ""),
+            content: `enviado ${msg.id} → ${to} (${args.type}, ${delivery}) · inbox ${inboxID}`,
+            metadata: { id: msg.id, inboxID, delivery },
           };
         },
       });
@@ -320,16 +854,13 @@ export default Plugin.define({
         name: "directory",
         description: "Lista alias registrados y sesiones descubiertas en este proyecto.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async () => {
+        options: { namespace: NS, codemode: true },
+        execute: async (): Promise<ToolResult> => {
           const lines = [`Aliases:\n${await aliasList()}`, "", "Sesiones del proyecto:"];
           try {
-            const page = await ctx.session.list({
-              directory: ctx.location.directory,
-              limit: 100,
-            });
-            for (const session of page.data ?? []) {
-              lines.push(`  ${(session as { id: string }).id} | ${(session as { title?: string }).title ?? ""}`);
+            const sessions = await listSessions();
+            for (const session of sessions) {
+              lines.push(`  ${session.id} | ${session.title}`);
             }
           } catch (error) {
             lines.push(`  (no se pudo listar: ${String(error)})`);
@@ -341,72 +872,98 @@ export default Plugin.define({
       editor.add({
         name: "read",
         description:
-          "Lee mensajes del bus ya entregados en una sesión (transcripción). Los mensajes aún en buzón no son visibles desde el SDK.",
+          "Lee mensajes del bus ya entregados en una sesión (transcripción completa). Los mensajes aún en buzón no son visibles desde el SDK.",
         input: {
           type: "object",
           properties: {
             who: { type: "string", description: "Alias o session ID (default: self)" },
-            limit: { type: "number", description: "Últimos N mensajes (default 8)" },
+            limit: { type: "number", description: "Últimos N mensajes (default 8, entre 1 y 100)" },
           },
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input, context) => {
-          const args = input as { who?: string; limit?: number };
-          const target = args.who ?? aliasOfSession(context.sessionID) ?? "self";
-          const sessionID = resolve(target) ?? context.sessionID;
-          if (!sessionID) return { content: `No se pudo resolver la sesión de ${target}` };
-          const messages = await ctx.session.context({ sessionID });
-          const headers: string[] = [];
-          for (const message of messages) {
-            const parts = (message as { parts?: Array<{ type?: string; text?: string }> }).parts ?? [];
-            for (const part of parts) {
-              if (typeof part.text === "string" && isBusMessage(part.text)) {
-                const header = parseHeader(part.text);
-                if (header) headers.push(header);
-              }
+        options: { namespace: NS, codemode: true },
+        execute: async (input, context): Promise<ToolResult> => {
+          const args = input as { who?: unknown; limit?: unknown };
+          const bounded = boundedLimit(args.limit, 8);
+          if ("error" in bounded) {
+            return toolError("El límite debe ser un número finito (se acota entre 1 y 100).", bounded.error);
+          }
+          await refreshCurrentBus();
+          const caller = (context as { sessionID?: unknown } | undefined)?.sessionID;
+          let sessionID: string | undefined;
+          if (args.who === undefined || args.who === "self") {
+            sessionID = isValidSessionID(caller) ? caller : undefined;
+            if (!sessionID) {
+              return toolError("No se pudo determinar la sesión que llama.", "missing_session");
+            }
+          } else {
+            const who = normalizeTarget(args.who);
+            sessionID = resolve(who);
+            if (!sessionID) {
+              return toolError(`Alias desconocido: ${who}. Aliases:\n${await aliasList()}`, "unknown_alias");
             }
           }
-          const limit = args.limit ?? 8;
-          await bump("stats/read");
+          const messages = (await ctx.session.context({ sessionID: sessionID as never })) as any[];
+          const texts: string[] = [];
+          for (const message of messages ?? []) {
+            const parts = (message as { parts?: Array<{ type?: string; text?: unknown }> }).parts ?? [];
+            for (const part of parts) {
+              if (typeof part.text === "string" && parseEnvelope(part.text)) texts.push(part.text);
+            }
+          }
+          await bump("stats/read").catch((error) => {
+            console.error("[agentbus] bump de stats/read falló:", error);
+          });
           return {
-            content: headers.length
-              ? headers.slice(-limit).join("\n")
-              : "(sin mensajes de bus entregados)",
+            content:
+              texts.length > 0
+                ? texts.slice(-bounded.limit).join("\n\n")
+                : "(sin mensajes de bus entregados)",
           };
         },
       });
 
       editor.add({
         name: "alias",
-        description: "Registra o actualiza un alias → session ID (persistente en el plugin).",
+        description: "Registra o actualiza un alias → session ID (persistente en el bus activo y en el proyecto).",
         input: {
           type: "object",
           properties: {
             alias: { type: "string" },
             sessionID: { type: "string" },
-            role: { type: "string", description: "lead | dev | reviewer (default: dev)" },
+            role: { type: "string", description: "P. ej. lead | dev | reviewer (default: dev)" },
           },
           required: ["alias", "sessionID"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input) => {
-          const args = input as { alias: string; sessionID: string; role?: string };
-          aliases = { ...aliases, [args.alias]: args.sessionID };
-          roles = { ...roles, [args.alias]: args.role ?? "dev" };
-          await ctx.storage.set(sk("aliases"), aliases);
-          await ctx.storage.set(sk("roles"), roles);
-          await setAliasInBus(currentBus, args.alias, args.sessionID, args.role ?? "dev");
-          return {
-            content: `alias ${args.alias} (${args.role ?? "dev"}) → ${args.sessionID} guardado`,
-          };
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { alias: unknown; sessionID: unknown; role?: unknown };
+          const invalid = validateRegistration(args.alias, args.sessionID, args.role);
+          if (invalid) {
+            return toolError(
+              invalid === "invalid_alias"
+                ? `Alias inválido: ${String(args.alias)} (token sin espacios, no reservado ni ses_…).`
+                : invalid === "invalid_session"
+                  ? `sessionID inválido: ${String(args.sessionID)} (debe ser ses_…).`
+                  : `Rol inválido: ${String(args.role)}`,
+              invalid,
+            );
+          }
+          const role = typeof args.role === "string" ? args.role : "dev";
+          try {
+            await registerAliasInBus(currentBus, args.alias as string, args.sessionID as string, role);
+          } catch (error) {
+            return toolError(`No se pudo guardar el alias: ${String(error)}`, "storage_error");
+          }
+          await emitChanged("alias");
+          return { content: `alias ${args.alias as string} (${role}) → ${args.sessionID as string} guardado` };
         },
       });
 
       editor.add({
         name: "connect",
-        description: "Conecta una sesión a un bus con nombre compartido, con alias y rol",
+        description: "Conecta una sesión a un bus con nombre compartido, con alias y rol, y lo activa en este proyecto",
         input: {
           type: "object",
           properties: {
@@ -418,114 +975,187 @@ export default Plugin.define({
           required: ["bus", "alias", "role"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input, context) => {
-          const args = input as {
-            bus: string;
-            alias: string;
-            role: string;
-            sessionID?: string;
-          };
-          const sessionID = args.sessionID ?? (context as { sessionID?: string }).sessionID;
-          if (!sessionID || !sessionID.startsWith("ses_")) {
-            return {
-              content: "Falta un sessionID válido (ses_...) para conectar al bus",
-              metadata: { error: "invalid_session" },
-            };
+        options: { namespace: NS, codemode: true },
+        execute: async (input, context): Promise<ToolResult> => {
+          const args = input as { bus: unknown; alias: unknown; role: unknown; sessionID?: unknown };
+          if (!isValidBusName(args.bus)) {
+            return toolError(`Nombre de bus inválido: ${String(args.bus)}`, "invalid_bus");
           }
-          const members = await readMembers(args.bus);
-          members[args.alias] = { sessionID, role: args.role };
-          await ctx.storage.set(gk(`buses/${args.bus}`), members);
-          await loadBus(args.bus);
+          const sessionID = (typeof args.sessionID === "string" ? args.sessionID : undefined) ??
+            (context as { sessionID?: unknown } | undefined)?.sessionID;
+          const invalid = validateRegistration(args.alias, sessionID, args.role);
+          if (invalid) {
+            return toolError(
+              invalid === "invalid_session"
+                ? "Falta un sessionID válido (ses_...) para conectar al bus."
+                : `Registro inválido (${invalid}).`,
+              invalid,
+            );
+          }
+          const role = args.role as string;
+          try {
+            await registerAliasInBus(args.bus, args.alias as string, sessionID as string, role, true);
+          } catch (error) {
+            return toolError(`No se pudo conectar al bus: ${String(error)}`, "storage_error");
+          }
+          await emitChanged("bus");
           return {
-            content: `${args.alias} (${args.role}) conectado al bus '${args.bus}' · ${sessionID}`,
+            content: `${args.alias as string} (${role}) conectado al bus '${args.bus}' · ${sessionID as string}`,
           };
         },
       });
 
       editor.add({
         name: "use",
-        description: "Selecciona el bus activo para este proyecto",
+        description: "Selecciona el bus activo para este proyecto (solo si el bus existe)",
         input: {
           type: "object",
           properties: { bus: { type: "string" } },
           required: ["bus"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input) => {
-          const bus = (input as { bus: string }).bus;
-          await loadBus(bus);
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const bus = (input as { bus: unknown }).bus;
+          if (!isValidBusName(bus)) {
+            return toolError(`Nombre de bus inválido: ${String(bus)}`, "invalid_bus");
+          }
+          const prevAliases = aliases;
+          const prevRoles = roles;
+          const prevBus = currentBus;
+          const prevExists = currentBusExists;
+          let ok: boolean;
+          try {
+            ok = await loadBus(bus);
+          } catch (error) {
+            aliases = prevAliases;
+            roles = prevRoles;
+            currentBus = prevBus;
+            currentBusExists = prevExists;
+            return toolError(`No se pudo activar el bus '${bus}': ${String(error)}`, "storage_error");
+          }
+          if (!ok) {
+            aliases = prevAliases;
+            roles = prevRoles;
+            currentBus = prevBus;
+            currentBusExists = prevExists;
+            return toolError(`Bus desconocido: ${bus}. El bus activo no cambió.`, "unknown_bus");
+          }
+          await emitChanged("bus");
           return { content: `bus activo: ${bus} · ${Object.keys(aliases).length} alias` };
         },
       });
 
       editor.add({
         name: "buses",
-        description: "Lista los buses con nombre y sus miembros",
+        description: "Lista los buses con nombre, sus miembros y cuál está activo en este proyecto",
         input: { type: "object", properties: {}, additionalProperties: false },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async () => {
-          const page = await ctx.storage.scan({ prefix: gk("buses/"), limit: 100 });
-          if (page.entries.length === 0) return { content: "(sin buses; usa bus_connect)" };
-          const lines = page.entries.map((entry) => {
-            const name = entry.key.slice(gk("buses/").length);
-            const members = entry.value && typeof entry.value === "object"
-              ? Object.keys(entry.value as Record<string, unknown>).length
-              : 0;
-            return `  ${name} · ${members} miembros${name === currentBus ? " · ACTIVO" : ""}`;
-          });
+        options: { namespace: NS, codemode: true },
+        execute: async (): Promise<ToolResult> => {
+          await refreshCurrentBus();
+          const buses = await listBuses();
+          const lines: string[] = [];
+          for (const bus of buses) {
+            lines.push(
+              `  ${bus.name} · ${bus.members.length} miembros${bus.name === currentBus ? " · ACTIVO" : ""}`,
+            );
+            for (const member of bus.members) {
+              lines.push(`    ${member.alias} (${member.role}) → ${member.sessionID}`);
+            }
+          }
           return { content: `Buses:\n${lines.join("\n")}` };
+        },
+      });
+
+      editor.add({
+        name: "create",
+        description: "Crea un bus con nombre vacío si no existe (no lo activa; usa bus_use para activarlo). Nunca borra miembros.",
+        input: {
+          type: "object",
+          properties: { bus: { type: "string", description: "Nombre del bus a crear" } },
+          required: ["bus"],
+          additionalProperties: false,
+        },
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const bus = (input as { bus: unknown }).bus;
+          if (!isValidBusName(bus)) {
+            return toolError(`Nombre de bus inválido: ${String(bus)}`, "invalid_bus");
+          }
+          let created: boolean;
+          try {
+            created = await createBus(bus);
+          } catch (error) {
+            return toolError(`No se pudo crear el bus: ${String(error)}`, "storage_error");
+          }
+          await emitChanged("bus");
+          return {
+            content: created
+              ? `Bus '${bus}' creado (vacío). Actívalo en este proyecto con ${NS}_use.`
+              : `El bus '${bus}' ya existía; no se modificó nada.`,
+          };
         },
       });
 
       editor.add({
         name: "setup",
         description:
-          "Registra un alias con sessionID directo (o con el índice de una lista cacheada), alias y rol",
+          "Registra un alias con sessionID directo (o con el índice de una lista cacheada de sesiones), alias y rol, en el bus activo",
         input: {
           type: "object",
           properties: {
             sessionID: { type: "string", description: "ID de sesión (ses_...)" },
-            index: { type: "number", description: "Alternativa: número de una lista cacheada" },
+            index: { type: "number", description: "Alternativa: número de una lista cacheada (ver wizard/sessions)" },
             alias: { type: "string" },
             role: { type: "string", description: "lead | dev | reviewer" },
           },
           required: ["alias", "role"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input) => {
-          const args = input as { sessionID?: string; index?: number; alias: string; role: string };
-          let sessionID = args.sessionID;
-          let title = sessionID ?? "";
-          if (!sessionID) {
-            const cached = (await ctx.storage.get(sk("wizard/sessions"))) as
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { sessionID?: unknown; index?: unknown; alias: unknown; role: unknown };
+          if (!isValidAliasName(args.alias)) {
+            return toolError(`Alias inválido: ${String(args.alias)}`, "invalid_alias");
+          }
+          if (!isValidRoleName(args.role)) {
+            return toolError(`Rol inválido: ${String(args.role)}`, "invalid_role");
+          }
+          let sessionID: string | undefined;
+          let title = "";
+          if (args.sessionID !== undefined) {
+            if (!isValidSessionID(args.sessionID)) {
+              return toolError("sessionID inválido (debe ser ses_…).", "bad_session");
+            }
+            sessionID = args.sessionID;
+            title = sessionID;
+          } else {
+            if (typeof args.index !== "number" || !Number.isInteger(args.index) || args.index < 0) {
+              return toolError("Falta un sessionID válido o un índice entero de una lista cacheada.", "bad_session");
+            }
+            const cached = (await readStored("wizard/sessions")) as
               | Array<{ index: number; id: string; title: string }>
               | undefined;
-            const chosen = cached?.find((s) => s.index === args.index);
-            if (!chosen) {
-              return {
-                content: "Falta un sessionID válido o un índice de una lista cacheada.",
-                metadata: { error: "bad_session" },
-              };
+            const chosen = Array.isArray(cached) ? cached.find((s) => s.index === args.index) : undefined;
+            if (!chosen || !isValidSessionID(chosen.id)) {
+              return toolError("Índice fuera de la lista cacheada de sesiones.", "bad_session");
             }
             sessionID = chosen.id;
-            title = chosen.title;
+            title = chosen.title || chosen.id;
           }
-          aliases = { ...aliases, [args.alias]: sessionID };
-          roles = { ...roles, [args.alias]: args.role };
-          await ctx.storage.set(sk("aliases"), aliases);
-          await ctx.storage.set(sk("roles"), roles);
-          return {
-            content: `${args.alias} (${args.role}) → ${title} · ${sessionID} guardado`,
-          };
+          try {
+            await registerAliasInBus(currentBus, args.alias, sessionID, args.role);
+          } catch (error) {
+            return toolError(`No se pudo guardar el alias: ${String(error)}`, "storage_error");
+          }
+          await emitChanged("alias");
+          return { content: `${args.alias} (${args.role}) → ${title} · ${sessionID} guardado` };
         },
       });
 
       editor.add({
         name: "disconnect",
-        description: "Desconecta un alias del bus (por defecto, el activo)",
+        description: "Desconecta un alias del bus (por defecto, el activo). Falla si el alias no existe.",
         input: {
           type: "object",
           properties: {
@@ -535,11 +1165,26 @@ export default Plugin.define({
           required: ["alias"],
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input) => {
-          const args = input as { alias: string; bus?: string };
-          const name = args.bus ?? currentBus;
-          await disconnectAlias(name, args.alias);
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { alias: unknown; bus?: unknown };
+          if (typeof args.alias !== "string" || !args.alias) {
+            return toolError("Falta el alias a desconectar.", "invalid_alias");
+          }
+          const name = typeof args.bus === "string" ? args.bus : currentBus;
+          if (!isValidBusName(name)) {
+            return toolError(`Nombre de bus inválido: ${name}`, "invalid_bus");
+          }
+          let removed: boolean;
+          try {
+            removed = await disconnectAlias(name, args.alias);
+          } catch (error) {
+            return toolError(`No se pudo desconectar: ${String(error)}`, "storage_error");
+          }
+          if (!removed) {
+            return toolError(`Alias no encontrado en el bus '${name}': ${args.alias}`, "not_found");
+          }
+          await emitChanged("alias");
           return { content: `${args.alias} desconectado del bus '${name}'` };
         },
       });
@@ -547,13 +1192,14 @@ export default Plugin.define({
       editor.add({
         name: "inbox",
         description:
-          "Lista mensajes enviados y aún no entregados (bajo demanda). No sondea el buzón en bucle.",
+          "Lista mensajes enviados y aún no entregados según el registro persistido del plugin (bajo demanda). No sondea el buzón en bucle.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async () => {
+        options: { namespace: NS, codemode: true },
+        execute: async (): Promise<ToolResult> => {
+          await loadPersistedPending();
           if (pending.size === 0) return { content: "(sin mensajes pendientes)" };
           const lines = [...pending.values()]
-            .sort((a, b) => a.at.localeCompare(b.at))
+            .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
             .map((p) => `  ${p.id} → ${p.to} · ${p.subject}${p.inboxID ? ` · inbox ${p.inboxID}` : ""}`);
           return { content: `Pendientes (${pending.size}):\n${lines.join("\n")}` };
         },
@@ -564,17 +1210,19 @@ export default Plugin.define({
         description:
           "Healthcheck del plugin: versión, alias, contadores enviados/entregados/lecturas y configuración activa.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async () => {
+        options: { namespace: NS, codemode: true },
+        execute: async (): Promise<ToolResult> => {
+          await refreshCurrentBus();
+          await loadPersistedPending();
           const lines = [
-            "agentbus 0.2.0 — ACTIVO",
+            `agentbus ${PLUGIN_VERSION} — ACTIVO`,
             `bus activo: ${currentBus}`,
-            `directorio: ${ctx.location.directory}`,
+            `directorio: ${directory}`,
             `alias (${Object.keys(aliases).length}): ${Object.keys(aliases).join(", ") || "-"}`,
             `delivery por defecto: ${options.defaultDelivery}`,
-            `enviados: ${await read("stats/sent")}`,
-            `entregados (evento): ${await read("stats/delivered")}`,
-            `lecturas bus_read: ${await read("stats/read")}`,
+            `enviados: ${await readCounter("stats/sent")}`,
+            `entregados (evento): ${await readCounter("stats/delivered")}`,
+            `lecturas ${NS}_read: ${await readCounter("stats/read")}`,
             `pendientes de entrega: ${pending.size}`,
             `hooks: context=${options.injectInstructions} prompt=${options.requireEnvelope}`,
             `skill=${options.registerSkill} commands=${options.registerCommands} audit=${options.audit}`,
@@ -592,10 +1240,13 @@ export default Plugin.define({
           properties: { limit: { type: "number" } },
           additionalProperties: false,
         },
-        options: { namespace: options.toolNamespace, codemode: true },
-        execute: async (input) => {
-          const limit = (input as { limit?: number }).limit ?? 10;
-          const entries = await auditEntries(limit);
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const bounded = boundedLimit((input as { limit?: unknown }).limit, 10);
+          if ("error" in bounded) {
+            return toolError("El límite debe ser un número finito (se acota entre 1 y 100).", bounded.error);
+          }
+          const entries = await auditEntries(bounded.limit);
           return {
             content: entries.length
               ? entries
@@ -612,12 +1263,12 @@ export default Plugin.define({
 
     if (options.registerSkill) {
       await ctx.skill.transform((editor) => {
-        const path = fileURLToPath(new URL("../PROTOCOL.md", import.meta.url));
+        const skillPath = fileURLToPath(new URL("../PROTOCOL.md", import.meta.url));
         editor.add({
           id: Skill.ID.make("agent-bus"),
           name: Skill.Name.make("Agent Bus"),
           description: "Protocolo de comunicación asíncrona entre sesiones de OpenCode",
-          path: Skill.Info.fields.path.make(path),
+          path: Skill.Info.fields.path.make(skillPath),
           content: RULES,
           // El context hook ya inyecta las reglas esenciales: evitar duplicarlas.
           autoinvoke: false,
@@ -632,16 +1283,35 @@ export default Plugin.define({
     }
 
     if (options.requireEnvelope) {
-      await ctx.session.hook("prompt", (event) => {
-        if (!isBusMessage(event.prompt.text)) {
-          const msg = envelope({
-            from: options.self,
-            to: "peer",
-            type: "QUESTION",
-            subject: "(sin asunto)",
-            body: event.prompt.text,
-          });
-          event.prompt.text = msg.text;
+      await ctx.session.hook("prompt", async (event) => {
+        const text = event.prompt.text;
+        const parsed = parseEnvelope(text);
+        if (!parsed) {
+          // Fail-closed: nunca se fabrica un sobre ni se atribuye un remitente.
+          throw new Error(
+            typeof text === "string" && text.startsWith("[FROM @")
+              ? "invalid_envelope: sobre de bus mal formado"
+              : "invalid_envelope: requireEnvelope exige un sobre de bus válido ([FROM @… → TO @… | ID … | TYPE …])",
+          );
+        }
+        try {
+          await refreshCurrentBus();
+        } catch (error) {
+          console.error("[agentbus] refresh falló al validar el prompt; se usa el caché:", error);
+        }
+        const sessionID = event.sessionID as unknown as string;
+        // Una entrega dirigida a esta misma sesión (p. ej. vía bus_send) es válida
+        // aunque FROM sea otro agente: la identidad del remitente la garantiza
+        // bus_send desde el contexto de la herramienta, no este hook.
+        const addressedHere =
+          parsed.to === sessionID ||
+          parsed.to === aliasOfSession(sessionID) ||
+          resolve(parsed.to) === sessionID;
+        if (addressedHere) return;
+        // Prompt compuesto localmente: el FROM debe ser quien compone.
+        const expected = aliasOfSession(sessionID) ?? sessionID;
+        if (parsed.from !== expected) {
+          throw new Error("sender_mismatch: el FROM no coincide con la sesión que compone el prompt");
         }
       });
     }
@@ -654,10 +1324,12 @@ export default Plugin.define({
           execute: async ({ sessionID, prompt, delivery }) => {
             const text = ((prompt as { text?: string })?.text ?? "").trim();
             const parts = text.split(/\s+/).filter(Boolean);
+            const fail = async (message: string): Promise<void> => {
+              await ctx.session.prompt({ sessionID, text: message, delivery });
+            };
             if (parts.length !== 3) {
-              await ctx.session.prompt({
-                sessionID,
-                text: [
+              await fail(
+                [
                   "# Conectar a un bus",
                   "",
                   "Escribe: `/bus-connect <nombre-bus> <alias> <rol>`",
@@ -666,15 +1338,24 @@ export default Plugin.define({
                   "",
                   `Bus activo: ${currentBus}`,
                 ].join("\n"),
-                delivery,
-              });
+              );
               return;
             }
             const [bus, alias, role] = parts;
-            const members = await readMembers(bus);
-            members[alias] = { sessionID, role };
-            await ctx.storage.set(gk(`buses/${bus}`), members);
-            await loadBus(bus);
+            const invalid = validateRegistration(alias, sessionID, role);
+            if (!isValidBusName(bus) || invalid) {
+              await fail(
+                `No se pudo conectar: bus/alias/rol o sessionID inválidos (bus=${bus}, alias=${alias}, rol=${role}).`,
+              );
+              return;
+            }
+            try {
+              await registerAliasInBus(bus, alias, sessionID as unknown as string, role, true);
+            } catch (error) {
+              await fail(`No se pudo conectar al bus '${bus}': ${String(error)}`);
+              return;
+            }
+            await emitChanged("bus");
             await ctx.session.prompt({
               sessionID,
               text: `Conectado al bus '${bus}' como ${alias} (${role}). Alias: ${Object.keys(aliases).join(", ") || "-"}`,
@@ -685,53 +1366,99 @@ export default Plugin.define({
       });
     }
 
-    const rpcRegistration = await ctx.rpc.register(AgentBus, {
+    rpcRegistration = await ctx.rpc.register(AgentBus, {
       overview: async () => {
-        const page = await ctx.session.list({
-          directory: ctx.location.directory,
-          limit: 100,
-        });
+        await refreshCurrentBus();
+        await loadPersistedPending();
+        const sessions = await listSessions();
         return {
-          directory: ctx.location.directory,
+          directory,
           currentBus,
           delivery: options.defaultDelivery,
-          self: options.self,
-          aliases: Object.entries(aliases).map(([alias, id]) => ({
-            alias,
-            sessionID: id,
-            role: roles[alias] ?? "dev",
-          })),
-          sessions: (page.data ?? []).map((session) => ({
-            id: String((session as { id: string }).id),
-            title: String((session as { title?: string }).title ?? ""),
+          aliases: Object.entries(aliases)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([alias, id]) => ({
+              alias,
+              sessionID: id,
+              role: hasOwn(roles, alias) ? roles[alias] : "dev",
+            })),
+          buses: (await listBuses().catch((error) => {
+            console.error("[agentbus] no se pudieron listar los buses:", error);
+            return [] as Array<{ name: string; members: Array<{ alias: string; sessionID: string; role: string }> }>;
+          })).map((bus) => ({ name: bus.name, active: bus.name === currentBus, members: bus.members })),
+          sessions: sessions.map((s) => ({
+            id: s.id,
+            title: s.title,
+            ...(s.parentID ? { parentID: s.parentID } : {}),
           })),
           counters: {
-            sent: await read("stats/sent"),
-            delivered: await read("stats/delivered"),
-            reads: await read("stats/read"),
+            sent: await readCounter("stats/sent"),
+            delivered: await readCounter("stats/delivered"),
+            reads: await readCounter("stats/read"),
             pending: pending.size,
           },
-        };
+        } as never;
       },
       setAlias: async (input, context) => {
-        const args = input as { alias: string; sessionID: string; role: string };
-        if (!args.sessionID.startsWith("ses_")) {
-          throw new Error("El sessionID debe empezar por ses_");
+        const args = input as { alias: unknown; sessionID: unknown; role: unknown; bus?: unknown };
+        const targetBus = typeof args.bus === "string" && args.bus ? args.bus : currentBus;
+        if (!isValidBusName(targetBus)) {
+          return context.error(
+            "invalid_bus",
+            `Nombre de bus no válido: ${String(args.bus)}`,
+            { code: "invalid_bus" },
+          );
         }
-        aliases = { ...aliases, [args.alias]: args.sessionID };
-        roles = { ...roles, [args.alias]: args.role || "dev" };
-        await ctx.storage.set(sk("aliases"), aliases);
-        await ctx.storage.set(sk("roles"), roles);
-        await setAliasInBus(currentBus, args.alias, args.sessionID, args.role || "dev");
-        await rpcRegistration.events.emit("changed", { kind: "alias" });
+        const invalid = validateRegistration(args.alias, args.sessionID, args.role);
+        if (invalid) {
+          // Error estructurado: lanzar un Error genérico se convierte en rpc.internal sin motivo.
+          const message =
+            invalid === "invalid_alias"
+              ? `Alias no válido (${String(args.alias)}): usa un solo token sin espacios ni símbolos (p. ej. tester1); no puede empezar por ses_ ni ser una palabra reservada.`
+              : invalid === "invalid_session"
+                ? `sessionID no válido (${String(args.sessionID)}): debe ser un id real de sesión (ses_…).`
+                : `Rol no válido (${String(args.role)}): usa un token corto sin espacios.`;
+          return context.error(invalid, message, { code: invalid });
+        }
+        await registerAliasInBus(
+          targetBus,
+          args.alias as string,
+          args.sessionID as string,
+          typeof args.role === "string" && args.role ? args.role : "dev",
+        );
+        await emitChanged("alias");
         return { ok: true };
       },
-      disconnect: async (input) => {
-        const args = input as { alias: string; bus?: string };
-        if (!args.alias) throw new Error("Falta el alias");
-        await disconnectAlias(args.bus ?? currentBus, args.alias);
-        await rpcRegistration.events.emit("changed", { kind: "alias" });
+      use: async (input, context) => {
+        const args = input as { bus: unknown };
+        if (!isValidBusName(args.bus)) {
+          return context.error("invalid_bus", `Nombre de bus no válido: ${String(args.bus)}`, {
+            code: "invalid_bus",
+          });
+        }
+        const ok = await loadBus(args.bus);
+        if (!ok) {
+          return context.error(
+            "unknown_bus",
+            `Bus desconocido: ${args.bus}. El bus activo no cambió.`,
+            { code: "unknown_bus" },
+          );
+        }
+        await emitChanged("bus");
         return { ok: true };
+      },
+      disconnect: async (input, context) => {
+        const args = input as { alias: unknown; bus?: unknown };
+        if (typeof args.alias !== "string" || !args.alias) {
+          return context.error("invalid_alias", "Falta el alias a desconectar.", { code: "invalid_alias" });
+        }
+        const name = typeof args.bus === "string" ? args.bus : currentBus;
+        if (!isValidBusName(name)) {
+          return context.error("invalid_bus", `Nombre de bus no válido: ${name}`, { code: "invalid_bus" });
+        }
+        const removed = await disconnectAlias(name, args.alias);
+        if (removed) await emitChanged("alias");
+        return { ok: removed };
       },
       audit: async (input) => {
         const limit = typeof (input as { limit?: unknown })?.limit === "number"
@@ -745,56 +1472,118 @@ export default Plugin.define({
       },
     });
 
+    await loadPersistedPending().catch((error) => {
+      console.error("[agentbus] no se pudieron recuperar los pendientes persistidos:", error);
+    });
+    await recoverPendingFromSent().catch((error) => {
+      console.error("[agentbus] no se pudieron recuperar pendientes desde sent/:", error);
+    });
+
     const controller = new AbortController();
     if (options.audit) {
       void (async () => {
         for await (const event of ctx.event.subscribe({
-          types: [
-            "session.inbox.enqueued",
-            "session.inbox.delivered",
-            "session.inbox.cancelled",
-          ],
+          types: ["session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled"],
           signal: controller.signal,
         })) {
+          let inboxID: string | null = null;
           try {
             const raw = event as unknown as Record<string, unknown>;
             // Los campos del evento viven en `data`, no en la raíz.
             const data = (raw.data ?? {}) as Record<string, unknown>;
-            const inboxID = typeof data.inboxID === "string" ? data.inboxID : null;
+            inboxID = typeof data.inboxID === "string" ? data.inboxID : null;
             const target = typeof data.sessionID === "string" ? data.sessionID : null;
-            if (event.type === "session.inbox.delivered" || event.type === "session.inbox.cancelled") {
-              if (inboxID) pending.delete(inboxID);
+            if (event.type === "session.inbox.enqueued") continue;
+
+            const pendingEntry = inboxID ? pending.get(inboxID) : undefined;
+            if (inboxID) {
+              pending.delete(inboxID);
+              await removeStored(`pending/${inboxID}`).catch(() => undefined);
             }
+
+            const recoverMeta = async (): Promise<Record<string, unknown> | undefined> => {
+              if (inboxID) {
+                const meta = (await ctx.storage.get(sk(`meta/${inboxID}`))) as Record<string, unknown> | undefined;
+                if (meta && typeof meta === "object" && Object.keys(meta).length > 0) return meta;
+              }
+              if (pendingEntry) return pendingEntry as unknown as Record<string, unknown>;
+              if (inboxID) return findSentByInbox(inboxID);
+              return undefined;
+            };
+
+            if (event.type === "session.inbox.cancelled") {
+              if (inboxID) {
+                const existing = await ctx.storage.get(sk(`cancelled/${inboxID}`));
+                if (existing === undefined) {
+                  const meta = await recoverMeta();
+                  await ctx.storage.set(sk(`cancelled/${inboxID}`), {
+                    at: new Date().toISOString(),
+                    sessionID: target,
+                    inboxID,
+                    id: typeof meta?.id === "string" ? meta.id : "",
+                    from: typeof meta?.from === "string" ? meta.from : "",
+                    to: typeof meta?.to === "string" ? meta.to : "",
+                    type: typeof meta?.type === "string" ? meta.type : "",
+                    subject: typeof meta?.subject === "string" ? meta.subject : "",
+                  });
+                }
+              }
+              continue;
+            }
+
             if (event.type !== "session.inbox.delivered") continue;
-            const meta = inboxID
-              ? ((await ctx.storage.get(sk(`meta/${inboxID}`))) as Record<string, unknown> | undefined)
-              : undefined;
-            await ctx.storage.set(
-              sk(`delivered/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
-              {
-                at: new Date().toISOString(),
-                sessionID: target,
-                inboxID,
-                id: typeof meta?.id === "string" ? meta.id : "",
-                from: typeof meta?.from === "string" ? meta.from : "",
-                to: typeof meta?.to === "string" ? meta.to : "",
-                type: typeof meta?.type === "string" ? meta.type : "",
-                subject: typeof meta?.subject === "string" ? meta.subject : "",
-              },
-            );
+            const deliveredKey = inboxID
+              ? `delivered/${inboxID}`
+              : `delivered/${new Date().toISOString()}-${randomUUID()}`;
+            // Idempotencia: una entrega ya registrada no vuelve a contar.
+            const already = inboxID ? await ctx.storage.get(sk(deliveredKey)) : undefined;
+            if (already !== undefined) continue;
+            const meta = await recoverMeta();
+            const metadataMissing = !meta || typeof meta.id !== "string" || typeof meta.from !== "string";
+            if (metadataMissing) {
+              console.error(
+                `[agentbus] audit_metadata_missing: entrega sin metadatos recuperables inboxID=${inboxID ?? "?"}`,
+              );
+            }
+            await ctx.storage.set(sk(deliveredKey), {
+              at: new Date().toISOString(),
+              sessionID: target,
+              inboxID,
+              id: typeof meta?.id === "string" ? meta.id : "",
+              from: typeof meta?.from === "string" ? meta.from : "",
+              to: typeof meta?.to === "string" ? meta.to : "",
+              type: typeof meta?.type === "string" ? meta.type : "",
+              subject: typeof meta?.subject === "string" ? meta.subject : "",
+              ...(metadataMissing ? { metadataMissing: true } : {}),
+            });
             await bump("stats/delivered");
-          } catch {
-            // La auditoría nunca debe romper el flujo de mensajería.
+            await pruneDelivered().catch((error) => {
+              console.error("[agentbus] poda de auditoría falló:", error);
+            });
+          } catch (error) {
+            console.error("[agentbus] error procesando evento de auditoría:", error);
+            try {
+              await ctx.storage.set(sk(`audit-errors/${randomUUID()}`), {
+                at: new Date().toISOString(),
+                eventType: event.type,
+                inboxID,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            } catch (persistError) {
+              console.error("[agentbus] tampoco se pudo persistir el error de auditoría:", persistError);
+            }
           }
         }
       })();
     }
 
-    return () => {
+    return async () => {
       controller.abort();
-      void rpcRegistration.dispose();
+      try {
+        await rpcRegistration?.dispose();
+      } catch (error) {
+        console.error("[agentbus] error al disponer el registro RPC:", error);
+      }
     };
   },
 });
-
-

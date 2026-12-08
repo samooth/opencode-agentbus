@@ -43,7 +43,6 @@ Options :
   "plugins": [{
     "package": "opencode-agentbus",
     "options": {
-      "self": "lead",
       "aliases": {
         "lead": "ses_...",
         "beam": "ses_...",
@@ -55,29 +54,31 @@ Options :
       "registerSkill": true,
       "registerCommands": true,
       "audit": true,
+      "auditRetention": 0,
       "toolNamespace": "bus"
     }
   }]
 }
 ```
 
-Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`. Pour obtenir les ID : `opencode api get /api/session`.
+Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`. Pour obtenir les ID : `opencode api get /api/session`. L'expéditeur est toujours la session appelante : il n'y a pas d'argument `from`, les envois sans session échouent fermés, et l'option dépréciée `self` est ignorée. `aliases` ne s'applique que tant que le bus actif n'a pas encore de membres stockés. Les noms d'outils suivent `toolNamespace` (`bus_send`, … par défaut). `auditRetention` vaut `0` par défaut (tout conserver) ; une valeur positive élague les entrées d'audit les plus anciennes au-delà de ce nombre. Avec `requireEnvelope: true`, les prompts qui ne sont pas des enveloppes valides sont rejetés plutôt qu'enveloppés.
 
 ## Outils
 
 | Outil | Usage |
 |---|---|
-| `bus_send` | Envoyer un message avec enveloppe ; `steer: true` uniquement pour les corrections/alertes |
-| `bus_read` | Lire les messages déjà livrés dans une session (à la demande) |
-| `bus_inbox` | Lister les messages envoyés et pas encore livrés (à la demande, sans polling) |
+| `bus_send` | Envoyer un message avec enveloppe (expéditeur = session appelante ; `steer: true` uniquement pour `CORRECCIÓN`/`ALERT`, rejeté sinon) |
+| `bus_read` | Lire le texte complet des messages du bus déjà livrés dans une session (l'alias doit exister ; `limit` 1–100, défaut 8) |
+| `bus_inbox` | Lister les messages du registre persistant des en attente du plugin, pas encore livrés (à la demande, sans polling) |
 | `bus_directory` | Lister les alias et les sessions du projet |
 | `bus_alias` | Enregistrer alias → session ID (persistant) |
-| `bus_disconnect` | Déconnecter un alias du bus actif (ou du bus indiqué dans `bus`) |
+| `bus_disconnect` | Déconnecter un alias du bus actif (ou du bus indiqué dans `bus`) ; échoue si l'alias est absent |
 | `bus_status` | Healthcheck : actif, alias, compteurs, messages en attente et configuration |
 | `bus_audit` | Voir les livraisons capturées par le plugin |
 | `bus_connect` | Connecter une session à un bus nommé avec alias et rôle |
-| `bus_use` | Sélectionner le bus actif de ce projet |
+| `bus_use` | Sélectionner le bus actif de ce projet (échoue sans changement si le bus n'existe pas) |
 | `bus_buses` | Lister les buses nommés et leurs membres |
+| `bus_create` | Créer un bus nommé vide (ne l'active pas) |
 | `bus_setup` | Enregistrer un alias depuis un `sessionID` (ou un index en cache), alias et rôle |
 
 Il enregistre également le skill `agent-bus` (`autoinvoke: false`, chargé avec `@agent-bus`) et
@@ -120,7 +121,7 @@ Un bus s'identifie par son nom (par exemple `team`) et peut avoir des membres is
 /bus-connect team lead lead
 ```
 
-Les outils `bus.connect`, `bus.use` et `bus.buses` sont également disponibles. Le **bus actif** est enregistré par projet ; les membres de chaque bus sont enregistrés globalement, si bien qu'un autre projet peut `bus.use("team")` et communiquer avec les mêmes alias. Les compteurs et l'audit restent séparés par projet. Les anciennes entrées sans préfixe restent historiques et ne sont pas migrées automatiquement.
+Les outils `bus.create`, `bus.connect`, `bus.use`, `bus.buses` et `bus.disconnect` (avec `bus`) gèrent aussi l'appartenance. Le **bus actif** est enregistré par projet ; les membres de chaque bus sont enregistrés globalement, si bien qu'un autre projet peut `bus.use("team")` et communiquer avec les mêmes alias. Les compteurs et l'audit restent séparés par projet. Les anciennes entrées par projet sont toujours lues en secours et fusionnées dans l'audit ; les nouvelles écritures utilisent une clé hachée du répertoire canonique complet, de sorte que des répertoires ne différant que par la ponctuation ne collisionnent plus. L'appartenance est par bus : une même session peut appartenir à plusieurs bus sous des alias différents, et déplacer une session consiste à l'enregistrer dans le nouveau bus puis à la déconnecter de l'ancien avec `bus.disconnect` + `bus`. `/bus-setup` affiche le bus actif dans son titre, permet de changer de bus actif et demande le bus cible lors de l'ajout d'une session.
 
 ## Message
 
@@ -155,7 +156,7 @@ npm run typecheck
 npm test
 ```
 
-Nécessite `@opencode/plugin` 2.4.1. L'API de la boîte de réception en attente n'est pas exposée dans le SDK du plugin : `bus_read` lit la transcription (messages livrés) ; pour vider la boîte de réception, utilisez l'API HTTP `DELETE /api/session/{id}/inbox/{inboxID}`.
+Nécessite `@opencode/plugin` 2.4.1. La boîte de réception en attente du serveur n'est pas exposée dans le SDK du plugin : `bus_read` renvoie le texte complet des messages du bus livrés depuis la transcription (défaut : les 8 derniers, `limit` borné à 1–100), et `bus_inbox` liste le registre persistant des en attente du plugin lui-même (récupéré au redémarrage), pas la boîte du serveur ; pour vider la boîte du serveur, utilisez l'API HTTP `DELETE /api/session/{id}/inbox/{inboxID}`. Avec `requireEnvelope: true`, les prompts qui ne sont pas des enveloppes valides sont rejetés plutôt qu'enveloppés, et une enveloppe composée localement doit porter la session qui compose comme `FROM`. Les mutations d'état partagé sont sérialisées dans le processus ; l'API de stockage n'offre aucune atomicité entre processus, donc aucune garantie inter-processus n'est promise.
 
 
 ## Dépannage
@@ -170,6 +171,5 @@ Nécessite `@opencode/plugin` 2.4.1. L'API de la boîte de réception en attente
   de façon asynchrone. Patientez un instant et réessayez.
 - **`rpc.unavailable: agentbus` dans la TUI** — le RPC est enregistré par emplacement. Ajoutez le plugin à `~/.config/opencode/opencode.jsonc` (s'applique à tous les projets) ou au `opencode.json(c)` du projet — `cli.json` ne charge que la partie TUI — et redémarrez. Une requête HTTP sans `location[directory]` renvoie aussi `rpc.unavailable` : c'est normal.
 
-Le lockfile utilise `overrides` pour épingler `glob` et `minimatch` à des versions corrigées tant que
-`@opencode/util` 2.4.1 demande encore des plages vulnérables. `npm audit` signale 0 vulnérabilité.
+Le lockfile utilise `overrides` pour épingler `glob`, `minimatch`, `cross-spawn` et `tar` à des versions corrigées tant que des plages transitives de l'arbre demandent encore des versions vulnérables. `npm audit` signale 0 vulnérabilité.
 Les overrides s'appliquent à ce dépôt ; les consommateurs npm résolvent leur propre arbre.
