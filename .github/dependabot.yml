@@ -10,6 +10,12 @@ updates:
       time: "06:00"
       timezone: "Europe/Madrid"
     open-pull-requests-limit: 5
+    ignore:
+      # @opentui/solid (0.9.x) declara peer solid-js ^1.9.12: aun no existe release
+      # compatible con solid-js 2 (npm ci falla con ERESOLVE). Retirar esta regla
+      # cuando OpenTUI publique soporte para solid-js 2.
+      - dependency-name: "solid-js"
+        versions: [">= 2.0.0"]
     commit-message:
       prefix: "deps"
     groups:
