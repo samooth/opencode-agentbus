@@ -432,7 +432,25 @@ export default Plugin.define({
       scanStored("delivered/");
 
     const auditEntries = async (limit: number) => {
-      const entries = await scanAuditRaw();
+      const raw = await scanAuditRaw();
+      // La misma entrega puede existir con la clave legada (timestamp-random) y con la
+      // nueva (inboxID): se deduplica por inboxID del valor, prefiriendo la clave nueva.
+      const byInbox = new Map<string, { key: string; value: unknown }>();
+      const rest: Array<{ key: string; value: unknown }> = [];
+      for (const entry of raw) {
+        const inboxID =
+          entry.value && typeof entry.value === "object"
+            ? (entry.value as { inboxID?: unknown }).inboxID
+            : undefined;
+        if (typeof inboxID === "string" && inboxID) {
+          const prev = byInbox.get(inboxID);
+          const score = (e: { key: string }) => (e.key.startsWith(sk("")) ? 1 : 0);
+          if (!prev || score(entry) > score(prev)) byInbox.set(inboxID, entry);
+        } else {
+          rest.push(entry);
+        }
+      }
+      const entries = [...byInbox.values(), ...rest];
       return sortAuditEntries(entries, limit).map((entry) => {
         const value =
           entry.value && typeof entry.value === "object"
@@ -452,25 +470,86 @@ export default Plugin.define({
       });
     };
 
-    const pruneDelivered = async (): Promise<void> => {
-      if (options.auditRetention <= 0) return;
-      const entries = await scanAuditRaw();
-      if (entries.length <= options.auditRetention) return;
-      const sorted = [...entries].sort((a, b) => {
-        const at = (e: { value: unknown }) =>
-          e.value && typeof e.value === "object" && typeof (e.value as { at?: unknown }).at === "string"
-            ? (e.value as { at: string }).at
-            : "";
-        return at(a).localeCompare(at(b)) || a.key.localeCompare(b.key);
-      });
-      const excess = sorted.slice(0, entries.length - options.auditRetention);
-      for (const entry of excess) {
+    /** inboxIDs con delivered/cancelled registrado (clave nueva o legada), para recuperación y poda. */
+    const terminalInboxIDs = async (): Promise<Set<string>> => {
+      const out = new Set<string>();
+      for (const prefix of ["delivered/", "cancelled/"]) {
+        for (const entry of await scanStored(prefix)) {
+          if (entry.value && typeof entry.value === "object") {
+            const inboxID = (entry.value as { inboxID?: unknown }).inboxID;
+            if (typeof inboxID === "string" && inboxID) out.add(inboxID);
+          }
+        }
+      }
+      return out;
+    };
+
+    const entryAt = (e: { value: unknown }): string =>
+      e.value && typeof e.value === "object" && typeof (e.value as { at?: unknown }).at === "string"
+        ? (e.value as { at: string }).at
+        : "";
+
+    const pruneFamily = async (
+      prefix: string,
+      keep: number,
+      filter?: (entry: { key: string; value: unknown }) => boolean,
+    ): Promise<void> => {
+      const entries = (await scanStored(prefix)).filter((e) => !filter || filter(e));
+      if (entries.length <= keep) return;
+      const sorted = [...entries].sort(
+        (a, b) => entryAt(a).localeCompare(entryAt(b)) || a.key.localeCompare(b.key),
+      );
+      for (const entry of sorted.slice(0, entries.length - keep)) {
         try {
           await ctx.storage.remove(entry.key);
         } catch (error) {
-          console.error(`[agentbus] no se pudo podar la entrega ${entry.key}:`, error);
+          console.error(`[agentbus] no se pudo podar ${entry.key}:`, error);
         }
       }
+    };
+
+    /**
+     * Retención por familias (solo si auditRetention > 0): conserva las `keep`
+     * entregadas/canceladas/errores más recientes. `sent/` y `meta/` solo se
+     * podan en estado terminal: un envío pendiente nunca se borra.
+     */
+    const pruneAudit = async (): Promise<void> => {
+      const keep = options.auditRetention;
+      if (keep <= 0) return;
+      // El conjunto terminal se calcula ANTES de podar delivered/: si no, la
+      // entrega más vieja perdería su marca terminal antes de podar su sent/.
+      const terminal = await terminalInboxIDs();
+      await pruneFamily("sent/", keep, (entry) => {
+        if (!entry.value || typeof entry.value !== "object") return false;
+        const v = entry.value as { failed?: unknown; inboxID?: unknown };
+        if (v.failed === true) return true;
+        return typeof v.inboxID === "string" && terminal.has(v.inboxID);
+      });
+      await pruneFamily("meta/", keep, (entry) => {
+        const marker = "meta/";
+        const inboxID = entry.key.slice(entry.key.indexOf(marker) + marker.length);
+        return terminal.has(inboxID);
+      });
+      await pruneFamily("delivered/", keep);
+      await pruneFamily("cancelled/", keep);
+      await pruneFamily("audit-errors/", keep);
+    };
+
+    /** Resumen de audit-errors/ para status/report: cuántos hay y el más reciente. */
+    const auditErrorSummary = async (): Promise<{ count: number; lastAt: string; lastError: string }> => {
+      const entries = await scanStored("audit-errors/");
+      if (entries.length === 0) return { count: 0, lastAt: "", lastError: "" };
+      const sorted = [...entries].sort(
+        (a, b) => entryAt(b).localeCompare(entryAt(a)) || b.key.localeCompare(a.key),
+      );
+      const last = sorted[0]!;
+      const value =
+        last.value && typeof last.value === "object" ? (last.value as Record<string, unknown>) : {};
+      return {
+        count: entries.length,
+        lastAt: typeof value.at === "string" ? value.at : "",
+        lastError: (typeof value.error === "string" ? value.error : "").slice(0, 160),
+      };
     };
 
     const parsePendingValue = (value: unknown, fallbackInboxID: string): PendingMessage | undefined => {
@@ -498,12 +577,15 @@ export default Plugin.define({
         const parsed = parsePendingValue(entry.value, inboxID);
         if (parsed) pending.set(inboxID, parsed);
       }
-      for (const inboxID of [...pending.keys()]) {
-        const delivered = await ctx.storage.get(sk(`delivered/${inboxID}`));
-        const cancelled = await ctx.storage.get(sk(`cancelled/${inboxID}`));
-        if (delivered !== undefined || cancelled !== undefined) {
-          pending.delete(inboxID);
-          await removeStored(`pending/${inboxID}`);
+      if (pending.size > 0) {
+        // Terminal también en formato legado (clave timestamp-random): se cruza
+        // por inboxID del valor, no solo por clave nueva.
+        const terminal = await terminalInboxIDs();
+        for (const inboxID of [...pending.keys()]) {
+          if (terminal.has(inboxID)) {
+            pending.delete(inboxID);
+            await removeStored(`pending/${inboxID}`);
+          }
         }
       }
     };
@@ -511,14 +593,12 @@ export default Plugin.define({
     /** Recupera en el arranque pendientes desde `sent/` que nunca llegaron a terminal. */
     const recoverPendingFromSent = async (): Promise<void> => {
       const sent = await scanStored("sent/");
+      const terminal = await terminalInboxIDs();
       for (const entry of sent) {
         if (!entry.value || typeof entry.value !== "object") continue;
         const v = entry.value as Record<string, unknown>;
         if (typeof v.inboxID !== "string" || !v.inboxID || v.failed === true) continue;
-        if (pending.has(v.inboxID)) continue;
-        const delivered = await ctx.storage.get(sk(`delivered/${v.inboxID}`));
-        const cancelled = await ctx.storage.get(sk(`cancelled/${v.inboxID}`));
-        if (delivered !== undefined || cancelled !== undefined) continue;
+        if (pending.has(v.inboxID) || terminal.has(v.inboxID)) continue;
         const parsed = parsePendingValue(entry.value, v.inboxID);
         if (parsed) pending.set(v.inboxID, parsed);
       }
@@ -552,8 +632,25 @@ export default Plugin.define({
     };
 
     const listSessions = async (): Promise<SessionSummary[]> => {
-      const page = await ctx.session.list({ directory, limit: 100 });
-      const sessions = toSessionSummaries((page as { data?: unknown })?.data ?? []);
+      // Pagina con cursor hasta el final (con guardia anti-cursor-repetido):
+      // con >100 sesiones, una sola página las escondería en silencio.
+      const all: unknown[] = [];
+      let cursor: string | undefined;
+      const seenCursors = new Set<string>();
+      for (;;) {
+        const page = await ctx.session.list({
+          directory,
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        });
+        const p = page as { data?: unknown; cursor?: { next?: unknown } | null };
+        if (Array.isArray(p.data)) all.push(...p.data);
+        const next = p.cursor?.next;
+        if (typeof next !== "string" || !next || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
+      const sessions = toSessionSummaries(all);
       await cacheSessions(sessions);
       return sessions;
     };
@@ -568,6 +665,7 @@ export default Plugin.define({
           sessionID: id,
           role: hasOwn(roles, alias) ? roles[alias] : "dev",
         }));
+      const auditErrors = await auditErrorSummary();
       const data = {
         project: directory,
         currentBus,
@@ -578,6 +676,7 @@ export default Plugin.define({
           delivered: await readCounter("stats/delivered"),
           reads: await readCounter("stats/read"),
           pending: pending.size,
+          auditErrors: auditErrors.count,
         },
         audit: await auditEntries(20),
       };
@@ -597,6 +696,10 @@ export default Plugin.define({
         `- entregados: ${data.counters.delivered}`,
         `- lecturas: ${data.counters.reads}`,
         `- pendientes: ${data.counters.pending}`,
+        `- errores de auditoría: ${data.counters.auditErrors}` +
+          (auditErrors.count > 0
+            ? ` (último ${auditErrors.lastAt || "?"}: ${auditErrors.lastError || "sin detalle"})`
+            : ""),
         "",
         "## Últimas entregas",
         ...data.audit.map(
@@ -720,6 +823,12 @@ export default Plugin.define({
           }
           if (typeof args.subject !== "string" || typeof args.body !== "string") {
             return toolError("subject y body deben ser cadenas.", "invalid_message");
+          }
+          if (
+            (args.replyTo !== undefined && typeof args.replyTo !== "string") ||
+            (args.supersedes !== undefined && typeof args.supersedes !== "string")
+          ) {
+            return toolError("replyTo y supersedes deben ser cadenas (IDs) si se aportan.", "invalid_message");
           }
           if (args.steer === true && !isSteerType(args.type)) {
             return toolError(
@@ -1214,6 +1323,7 @@ export default Plugin.define({
         execute: async (): Promise<ToolResult> => {
           await refreshCurrentBus();
           await loadPersistedPending();
+          const auditErrors = await auditErrorSummary();
           const lines = [
             `agentbus ${PLUGIN_VERSION} — ACTIVO`,
             `bus activo: ${currentBus}`,
@@ -1224,6 +1334,10 @@ export default Plugin.define({
             `entregados (evento): ${await readCounter("stats/delivered")}`,
             `lecturas ${NS}_read: ${await readCounter("stats/read")}`,
             `pendientes de entrega: ${pending.size}`,
+            `errores de auditoría: ${auditErrors.count}` +
+              (auditErrors.count > 0
+                ? ` (último ${auditErrors.lastAt || "?"}: ${auditErrors.lastError || "sin detalle"})`
+                : ""),
             `hooks: context=${options.injectInstructions} prompt=${options.requireEnvelope}`,
             `skill=${options.registerSkill} commands=${options.registerCommands} audit=${options.audit}`,
             "regla anti-polling: activa (ver PROTOCOL.md)",
@@ -1527,6 +1641,8 @@ export default Plugin.define({
                     subject: typeof meta?.subject === "string" ? meta.subject : "",
                   });
                 }
+                // Terminal: los metadatos pre-registrados ya no hacen falta.
+                await removeStored(`meta/${inboxID}`);
               }
               continue;
             }
@@ -1537,7 +1653,10 @@ export default Plugin.define({
               : `delivered/${new Date().toISOString()}-${randomUUID()}`;
             // Idempotencia: una entrega ya registrada no vuelve a contar.
             const already = inboxID ? await ctx.storage.get(sk(deliveredKey)) : undefined;
-            if (already !== undefined) continue;
+            if (already !== undefined) {
+              if (inboxID) await removeStored(`meta/${inboxID}`);
+              continue;
+            }
             const meta = await recoverMeta();
             const metadataMissing = !meta || typeof meta.id !== "string" || typeof meta.from !== "string";
             if (metadataMissing) {
@@ -1557,7 +1676,8 @@ export default Plugin.define({
               ...(metadataMissing ? { metadataMissing: true } : {}),
             });
             await bump("stats/delivered");
-            await pruneDelivered().catch((error) => {
+            if (inboxID) await removeStored(`meta/${inboxID}`);
+            await pruneAudit().catch((error) => {
               console.error("[agentbus] poda de auditoría falló:", error);
             });
           } catch (error) {

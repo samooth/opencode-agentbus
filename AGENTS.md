@@ -94,7 +94,7 @@ No editar documentación generada ni `node_modules`. `package-lock.json` se actu
 
 ```bash
 npm run typecheck     # debe dar 0
-npm test              # 34/34
+npm test              # 40/40
 npm audit             # 0 vulnerabilidades (overrides de glob/minimatch)
 npm pack --dry-run    # 14 archivos, v0.2.0
 ```

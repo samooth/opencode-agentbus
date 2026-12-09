@@ -61,7 +61,7 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 }
 ```
 
-如果没有传入 `aliases`，可用 `bus_alias` 热注册。获取 ID 的方法：`opencode api get /api/session`。发送者始终是调用会话：没有 `from` 参数，无会话的发送会失败关闭，已弃用的 `self` 选项会被忽略。`aliases` 仅在当前总线尚无已存成员时生效。工具名称遵循 `toolNamespace`（默认 `bus_send` 等）。`auditRetention` 默认是 `0`（保留全部）；正数会修剪超出该数量的最旧审计条目。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝，而不是被包装。
+如果没有传入 `aliases`，可用 `bus_alias` 热注册。获取 ID 的方法：`opencode api get /api/session`。发送者始终是调用会话：没有 `from` 参数，无会话的发送会失败关闭，已弃用的 `self` 选项会被忽略。`aliases` 仅在当前总线尚无已存成员时生效。工具名称遵循 `toolNamespace`（默认 `bus_send` 等）。`auditRetention` 默认是 `0`（保留全部）；正数会修剪超出该数量的最旧审计条目（涵盖 delivered、sent（仅终态）、cancelled、meta 和 audit-errors 记录）。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝，而不是被包装。
 
 ## 工具
 
@@ -73,7 +73,7 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 | `bus_directory` | 列出项目中的别名和会话 |
 | `bus_alias` | 注册别名 → session ID（持久化） |
 | `bus_disconnect` | 从当前总线（或指定的 `bus`）断开某个别名；别名不存在时失败 |
-| `bus_status` | 健康检查：当前状态、别名、计数器、待处理项和配置 |
+| `bus_status` | 健康检查：当前状态、别名、计数器、待处理项、审计错误和配置 |
 | `bus_audit` | 查看插件捕获的投递记录 |
 | `bus_connect` | 将会话连接到具名共享总线，指定别名和角色 |
 | `bus_use` | 选择本项目的当前总线（总线不存在时失败且不改变当前状态） |

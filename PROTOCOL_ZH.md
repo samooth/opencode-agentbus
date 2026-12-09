@@ -6,7 +6,7 @@
 
 ## 1. 传输
 
-总线使用 OpenCode 的 API（`session.prompt`）向其他会话投递 prompt。插件按 `toolNamespace` 注册消息工具（默认 `bus_*`，含用于管理总线的 `bus_create`/`bus_use`）；API 只是传输，**不是事实来源**。协议内容写入项目的决策文件（例如 `FEEDBACK.md` 或 `DECISIONS.md`）。
+总线使用 OpenCode 的 API（`session.prompt`）向其他会话投递 prompt。插件按 `toolNamespace` 注册消息工具（默认 `bus_*`，含用于管理总线的 `bus_create`/`bus_use`）；API 只是传输，**不是事实来源**。协议内容写入项目的决策文件（例如 `FEEDBACK.md` 或 `DECISIONS.md`）。共享状态的变更在进程内串行化；存储 API 不提供跨进程原子性，因此不做跨进程保证。
 
 ## 2. 强制信封
 
@@ -47,4 +47,4 @@
 
 ## 6. 历史与审计
 
-插件在接纳前预登记每条消息的元数据和待处理记录，按收件箱 ID 保存 `session.inbox.delivered` 事件（幂等：重复投递不会重复计数），并持久化待处理条目以便重启后恢复；失败会被记录并存入 `audit-errors/`，而不是被静默吞掉。`bus_audit` 显示这些投递。消息登记到仓库后，用 API `/api/session/{id}/inbox` 清空服务端收件箱。默认保留全部审计历史；`auditRetention` 选项（0 = 不限制）会修剪超出设定数量的最旧投递。
+插件在接纳前预登记每条消息的元数据和待处理记录，按收件箱 ID 保存 `session.inbox.delivered` 事件（幂等：重复投递不会重复计数），并持久化待处理条目以便重启后恢复；失败会被记录并存入 `audit-errors/`，而不是被静默吞掉。`bus_audit` 显示这些投递。消息登记到仓库后，用 API `/api/session/{id}/inbox` 清空服务端收件箱。默认保留全部审计历史；`auditRetention` 选项（0 = 不限制）会修剪超出设定数量的最旧投递（以及终态 sent、meta、cancelled 和 audit-errors 记录）。

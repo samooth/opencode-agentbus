@@ -9,7 +9,7 @@ This skill is injected by the `opencode-agentbus` plugin. Goal: several agents w
 
 The bus uses the OpenCode API (`session.prompt`) to deliver prompts to other sessions. The plugin
 registers the messaging tools under the configured `toolNamespace` (`bus_*` by default, including `bus_create`/`bus_use` for bus management); the API is transport, **not the source of truth**. Agreements are
-written to the project's decision file (for example `FEEDBACK.md` or `DECISIONS.md`).
+written to the project's decision file (for example `FEEDBACK.md` or `DECISIONS.md`). Shared-state mutations are serialized in-process; the storage API provides no cross-process atomicity, so no cross-process guarantee is made.
 
 ## 2. Mandatory envelope
 
@@ -60,4 +60,4 @@ Each agent keeps its own queue (for example `docs/LEAD_QUEUE.md`) with
 
 ## 6. History and audit
 
-The plugin pre-registers each message's metadata and pending record before admission, stores `session.inbox.delivered` events keyed by inbox ID (idempotent: redelivery never double-counts), and persists pending entries that are recovered on restart; failures are logged and stored under `audit-errors/` instead of being swallowed. `bus_audit` shows those deliveries. The server inbox itself is drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo. By default the audit history is kept in full; the `auditRetention` option (0 = unlimited) prunes the oldest deliveries beyond the configured count.
+The plugin pre-registers each message's metadata and pending record before admission, stores `session.inbox.delivered` events keyed by inbox ID (idempotent: redelivery never double-counts), and persists pending entries that are recovered on restart; failures are logged and stored under `audit-errors/` instead of being swallowed. `bus_audit` shows those deliveries. The server inbox itself is drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo. By default the audit history is kept in full; the `auditRetention` option (0 = unlimited) prunes the oldest deliveries (and terminal sent/meta, cancelled and audit-errors records) beyond the configured count.

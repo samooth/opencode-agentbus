@@ -7,6 +7,7 @@ import {
   isValidAliasName,
   isValidBusName,
   isValidSessionID,
+  makeId,
   parseEnvelope,
   sortAuditEntries,
 } from "../src/protocol.ts";
@@ -23,6 +24,10 @@ const valid = () =>
     id: "MSG-9-9",
     now: new Date("2026-11-24T10:00:00Z"),
   });
+
+test("makeId lleva sufijo de 8 hex del UUID (no Math.random)", () => {
+  assert.match(makeId(), /^MSG-\d+-\d+-[0-9a-z]+-[0-9a-f]{8}$/);
+});
 
 test("parseEnvelope hace round-trip de un sobre válido completo", () => {
   const parsed = parseEnvelope(valid().text);

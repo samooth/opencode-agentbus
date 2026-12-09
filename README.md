@@ -64,7 +64,7 @@ Options:
 ```
 
 If you do not pass `aliases`, register them at runtime with `bus_alias`. To obtain session IDs:
-`opencode api get /api/session`. The sender is always the calling session: there is no `from` argument, caller-less sends fail closed, and the deprecated `self` option is ignored. `aliases` only applies while the active named bus has no stored members yet. Tool names follow `toolNamespace` (`bus_send`, … by default). `auditRetention` defaults to `0` (keep everything); a positive value prunes the oldest audit entries beyond that count. `requireEnvelope: true` rejects prompts that are not valid bus envelopes instead of wrapping them.
+`opencode api get /api/session`. The sender is always the calling session: there is no `from` argument, caller-less sends fail closed, and the deprecated `self` option is ignored. `aliases` only applies while the active named bus has no stored members yet. Tool names follow `toolNamespace` (`bus_send`, … by default). `auditRetention` defaults to `0` (keep everything); a positive value prunes the oldest audit entries beyond that count across the delivered, sent (terminal only), cancelled, meta and audit-errors records. `requireEnvelope: true` rejects prompts that are not valid bus envelopes instead of wrapping them.
 
 ## Tools
 
@@ -76,7 +76,7 @@ If you do not pass `aliases`, register them at runtime with `bus_alias`. To obta
 | `bus_directory` | List aliases and sessions in the project |
 | `bus_alias` | Register alias → session ID (persistent) |
 | `bus_disconnect` | Disconnect an alias from the active bus (or from `bus` if provided); fails if the alias is absent |
-| `bus_status` | Healthcheck: active, aliases, counters, pending and configuration |
+| `bus_status` | Healthcheck: active, aliases, counters, pending, audit errors and configuration |
 | `bus_audit` | Show deliveries captured by the plugin |
 | `bus_connect` | Connect a session to a named shared bus with alias and role |
 | `bus_use` | Select the active bus for this project (fails without changes if the bus does not exist) |

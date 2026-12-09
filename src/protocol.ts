@@ -1,4 +1,5 @@
 /** Envelope del bus. Sin dependencias de OpenCode: portable y testeable. */
+import { randomUUID } from "node:crypto";
 
 export type MessageType =
   | "QUESTION"
@@ -140,7 +141,7 @@ export function makeId(now: Date = new Date()): string {
   sequence += 1;
   return (
     `MSG-${Math.floor(now.getTime() / 1000)}-${process.pid}` +
-    `-${sequence.toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    `-${sequence.toString(36)}-${randomUUID().replace(/-/g, "").slice(0, 8)}`
   );
 }
 

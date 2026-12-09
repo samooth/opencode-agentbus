@@ -64,7 +64,7 @@ Opciones:
 ```
 
 Si no pasas `aliases`, regístralos en caliente con `bus_alias`. Para obtener los IDs:
-`opencode api get /api/session`. El remitente es siempre la sesión que llama: no existe argumento `from`, los envíos sin sesión fallan cerrados y la opción obsoleta `self` se ignora. `aliases` solo aplica mientras el bus activo aún no tiene miembros guardados. Los nombres de herramientas siguen a `toolNamespace` (`bus_send`, … por defecto). `auditRetention` vale `0` por defecto (conservar todo); un valor positivo poda las entradas de auditoría más antiguas más allá de ese conteo. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse.
+`opencode api get /api/session`. El remitente es siempre la sesión que llama: no existe argumento `from`, los envíos sin sesión fallan cerrados y la opción obsoleta `self` se ignora. `aliases` solo aplica mientras el bus activo aún no tiene miembros guardados. Los nombres de herramientas siguen a `toolNamespace` (`bus_send`, … por defecto). `auditRetention` vale `0` por defecto (conservar todo); un valor positivo poda las entradas de auditoría más antiguas más allá de ese conteo en los registros delivered, sent (solo terminales), cancelled, meta y audit-errors. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse.
 
 ## Herramientas
 
@@ -76,7 +76,7 @@ Si no pasas `aliases`, regístralos en caliente con `bus_alias`. Para obtener lo
 | `bus_directory` | Listar alias y sesiones del proyecto |
 | `bus_alias` | Registrar alias → session ID (persistente) |
 | `bus_disconnect` | Desconectar un alias del bus activo (o del indicado en `bus`); falla si el alias no existe |
-| `bus_status` | Healthcheck: activo, alias, contadores, pendientes y configuración |
+| `bus_status` | Healthcheck: activo, alias, contadores, pendientes, errores de auditoría y configuración |
 | `bus_audit` | Ver entregas capturadas por el plugin |
 | `bus_connect` | Conectar una sesión a un bus con nombre, con alias y rol |
 | `bus_use` | Seleccionar el bus activo de este proyecto (falla sin cambios si el bus no existe) |

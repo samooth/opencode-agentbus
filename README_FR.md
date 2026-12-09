@@ -61,7 +61,7 @@ Options :
 }
 ```
 
-Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`. Pour obtenir les ID : `opencode api get /api/session`. L'expéditeur est toujours la session appelante : il n'y a pas d'argument `from`, les envois sans session échouent fermés, et l'option dépréciée `self` est ignorée. `aliases` ne s'applique que tant que le bus actif n'a pas encore de membres stockés. Les noms d'outils suivent `toolNamespace` (`bus_send`, … par défaut). `auditRetention` vaut `0` par défaut (tout conserver) ; une valeur positive élague les entrées d'audit les plus anciennes au-delà de ce nombre. Avec `requireEnvelope: true`, les prompts qui ne sont pas des enveloppes valides sont rejetés plutôt qu'enveloppés.
+Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`. Pour obtenir les ID : `opencode api get /api/session`. L'expéditeur est toujours la session appelante : il n'y a pas d'argument `from`, les envois sans session échouent fermés, et l'option dépréciée `self` est ignorée. `aliases` ne s'applique que tant que le bus actif n'a pas encore de membres stockés. Les noms d'outils suivent `toolNamespace` (`bus_send`, … par défaut). `auditRetention` vaut `0` par défaut (tout conserver) ; une valeur positive élague les entrées d'audit les plus anciennes au-delà de ce nombre dans les enregistrements delivered, sent (terminaux uniquement), cancelled, meta et audit-errors. Avec `requireEnvelope: true`, les prompts qui ne sont pas des enveloppes valides sont rejetés plutôt qu'enveloppés.
 
 ## Outils
 
@@ -73,7 +73,7 @@ Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`.
 | `bus_directory` | Lister les alias et les sessions du projet |
 | `bus_alias` | Enregistrer alias → session ID (persistant) |
 | `bus_disconnect` | Déconnecter un alias du bus actif (ou du bus indiqué dans `bus`) ; échoue si l'alias est absent |
-| `bus_status` | Healthcheck : actif, alias, compteurs, messages en attente et configuration |
+| `bus_status` | Healthcheck : actif, alias, compteurs, messages en attente, erreurs d'audit et configuration |
 | `bus_audit` | Voir les livraisons capturées par le plugin |
 | `bus_connect` | Connecter une session à un bus nommé avec alias et rôle |
 | `bus_use` | Sélectionner le bus actif de ce projet (échoue sans changement si le bus n'existe pas) |

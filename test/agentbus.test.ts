@@ -132,8 +132,13 @@ async function start(shared: Shared, options: Record<string, unknown> = {}, dire
         shared.promptCalls.push({ ...input, metaExistedBefore: metaBefore });
         return { id: input?.id ?? `msg_mock${shared.promptCalls.length}` };
       },
-      async list() {
-        return { data: clone(shared.sessions) };
+      async list(input?: { limit?: number; cursor?: string }) {
+        const limit = input?.limit ?? 100;
+        const start = input?.cursor ? Number(input.cursor) : 0;
+        const all = clone(shared.sessions);
+        const data = all.slice(start, start + limit);
+        const nextStart = start + data.length;
+        return { data, cursor: { next: nextStart < all.length ? String(nextStart) : null } };
       },
       async context(input: { sessionID: string }) {
         return clone(shared.messages[input.sessionID] ?? []);
@@ -615,6 +620,92 @@ test("bus_create crea un bus vacío sin borrar miembros; bus_buses lista miembro
   const listing = await busesTool({}, { sessionID: SES_LEAD });
   assert.match(listing.content, /pruebas · 2 miembros · ACTIVO/);
   assert.match(listing.content, /beam \(dev\) → ses_beam/);
+  await inst.cleanup();
+});
+
+test("overview pagina session.list con cursor hasta el final (>100 sesiones)", async () => {
+  const shared = makeShared();
+  shared.sessions = Array.from({ length: 205 }, (_, i) => ({
+    id: `ses_page${String(i).padStart(3, "0")}000000000000`,
+    title: `Sesión ${i}`,
+  }));
+  const inst = await start(shared);
+  const overview = await inst.handlers.overview({}, {});
+  assert.equal(overview.sessions.length, 205);
+  assert.ok(overview.sessions.some((s: any) => s.id.startsWith("ses_page204")));
+  await inst.cleanup();
+});
+
+test("retención: meta se borra al entregar y sent solo se poda en terminal", async () => {
+  const shared = makeShared();
+  const inst = await start(shared, { auditRetention: 2 });
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    await send({ to: "beam", type: "INFO", subject: `ret-${i}`, body: "b" }, { sessionID: SES_LEAD });
+    ids.push(shared.promptCalls[shared.promptCalls.length - 1].id);
+  }
+  // Antes de entregar: meta y sent existen para los 3.
+  assert.equal([...shared.store.keys()].filter((k) => k.includes("/meta/")).length, 3);
+  for (const id of ids) {
+    shared.pushEvent({ type: "session.inbox.delivered", data: { sessionID: SES_BEAM, inboxID: id } });
+  }
+  await waitFor(() => [...shared.store.keys()].filter((k) => k.includes("/meta/")).length === 0);
+  await tick(40);
+  const sentKeys = [...shared.store.keys()].filter((k) => k.includes("/sent/"));
+  assert.equal(sentKeys.length, 2, "sent terminal podado a auditRetention; nunca pendientes");
+  await inst.cleanup();
+});
+
+test("auditoría deduplica entregas legacy/nueva por inboxID prefiriendo la clave nueva", async () => {
+  const { projectKeyFor, legacyProjectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const inst = await start(shared, {}, "/work/proj");
+  const base = { sessionID: SES_BEAM, inboxID: "msg_dup1", id: "MSG-dup", from: "lead", to: "beam", type: "INFO" };
+  shared.store.set(`${legacyProjectKeyFor("/work/proj")}/delivered/2026-01-01T00:00:00.000Z-abc123`, {
+    ...base, at: "2026-01-01T00:00:00.000Z", subject: "legado",
+  });
+  shared.store.set(`${projectKeyFor("/work/proj")}/delivered/msg_dup1`, {
+    ...base, at: "2026-01-01T00:00:01.000Z", subject: "nuevo",
+  });
+  const audit = await inst.handlers.audit({ limit: 10 }, {});
+  const matches = audit.entries.filter((e: any) => e.inboxID === "msg_dup1");
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].subject, "nuevo");
+  await inst.cleanup();
+});
+
+test("bus_send rechaza replyTo/supersedes no-cadena (invalid_message, sin enviar)", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  for (const extra of [{ replyTo: 123 }, { supersedes: true }]) {
+    const res = await send(
+      { to: "beam", type: "INFO", subject: "s", body: "b", ...extra },
+      { sessionID: SES_LEAD },
+    );
+    assert.equal(res.metadata?.error, "invalid_message", JSON.stringify(extra));
+  }
+  assert.equal(shared.promptCalls.length, 0);
+  await inst.cleanup();
+});
+
+test("bus_status muestra el resumen de audit-errors", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  shared.store.set(`${projectKeyFor("/work/proj")}/audit-errors/err1`, {
+    at: "2026-01-02T00:00:00.000Z",
+    eventType: "session.inbox.delivered",
+    inboxID: "msg_x",
+    error: "boom de auditoría",
+  });
+  const inst = await start(shared);
+  const status = inst.tools.get("status")!.execute;
+  const res = await status({}, { sessionID: SES_LEAD });
+  assert.match(res.content, /errores de auditoría: 1/);
+  assert.match(res.content, /boom de auditoría/);
   await inst.cleanup();
 });
 

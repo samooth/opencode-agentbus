@@ -9,7 +9,7 @@ paralelo **sin que el humano haga de cartero** y sin interrumpirlo salvo fail-cl
 
 El bus usa la API de OpenCode (`session.prompt`) para entregar prompts a otras sesiones. El plugin
 registra las herramientas de mensajería según `toolNamespace` (`bus_*` por defecto, incluidas `bus_create`/`bus_use` para gestionar buses); el API es transporte, **no fuente de verdad**. Los acuerdos se
-escriben en el archivo de decisiones del proyecto (por ejemplo `FEEDBACK.md` o `DECISIONS.md`).
+escriben en el archivo de decisiones del proyecto (por ejemplo `FEEDBACK.md` o `DECISIONS.md`). Las mutaciones de estado compartido se serializan en el proceso; la API de storage no ofrece atomicidad entre procesos, así que no se promete garantía entre procesos.
 
 ## 2. Sobre obligatorio
 
@@ -60,4 +60,4 @@ Cada agente mantiene su propia cola (por ejemplo `docs/LEAD_QUEUE.md`) con ítem
 
 ## 6. Historial y auditoría
 
-El plugin pre-registra los metadatos y el registro pendiente de cada mensaje antes de admitirlo, guarda los eventos `session.inbox.delivered` indexados por ID de buzón (idempotente: una reentrega nunca cuenta dos veces) y persiste los pendientes, que se recuperan al reiniciar; los fallos se registran y guardan en `audit-errors/` en lugar de tragarse. `bus_audit` muestra esas entregas. El buzón del servidor se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo. Por defecto el historial se conserva entero; la opción `auditRetention` (0 = sin límite) poda las entregas más antiguas más allá del conteo configurado.
+El plugin pre-registra los metadatos y el registro pendiente de cada mensaje antes de admitirlo, guarda los eventos `session.inbox.delivered` indexados por ID de buzón (idempotente: una reentrega nunca cuenta dos veces) y persiste los pendientes, que se recuperan al reiniciar; los fallos se registran y guardan en `audit-errors/` en lugar de tragarse. `bus_audit` muestra esas entregas. El buzón del servidor se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo. Por defecto el historial se conserva entero; la opción `auditRetention` (0 = sin límite) poda las entregas más antiguas (y los registros sent terminales, meta, cancelled y audit-errors) más allá del conteo configurado.

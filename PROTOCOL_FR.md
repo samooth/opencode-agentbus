@@ -6,7 +6,7 @@ Ce skill est injecté par le plugin `opencode-agentbus`. Objectif : que plusieur
 
 ## 1. Transport
 
-Le bus utilise l'API d'OpenCode (`session.prompt`) pour livrer des prompts à d'autres sessions. Le plugin enregistre les outils de messagerie selon `toolNamespace` (`bus_*` par défaut, y compris `bus_create`/`bus_use` pour gérer les bus) ; l'API est un transport, **pas une source de vérité**. Les accords sont consignés dans le fichier de décisions du projet (par exemple `FEEDBACK.md` ou `DECISIONS.md`).
+Le bus utilise l'API d'OpenCode (`session.prompt`) pour livrer des prompts à d'autres sessions. Le plugin enregistre les outils de messagerie selon `toolNamespace` (`bus_*` par défaut, y compris `bus_create`/`bus_use` pour gérer les bus) ; l'API est un transport, **pas une source de vérité**. Les accords sont consignés dans le fichier de décisions du projet (par exemple `FEEDBACK.md` ou `DECISIONS.md`). Les mutations d'état partagé sont sérialisées dans le processus ; l'API de stockage n'offre aucune atomicité entre processus, donc aucune garantie inter-processus n'est promise.
 
 ## 2. Enveloppe obligatoire
 
@@ -47,4 +47,4 @@ Chaque agent maintient sa propre file (par exemple `docs/LEAD_QUEUE.md`) avec de
 
 ## 6. Historique et audit
 
-Le plugin pré-enregistre les métadonnées et l'enregistrement en attente de chaque message avant l'admission, stocke les événements `session.inbox.delivered` indexés par ID de boîte (idempotent : une re-livraison ne compte jamais deux fois) et persiste les en attente, récupérés au redémarrage ; les échecs sont journalisés et stockés sous `audit-errors/` au lieu d'être avalés. `bus_audit` affiche ces livraisons. La boîte du serveur se vide avec l'API `/api/session/{id}/inbox` lorsque les messages sont déjà consignés dans le repo. Par défaut, l'historique complet est conservé ; l'option `auditRetention` (0 = illimité) élague les livraisons les plus anciennes au-delà du nombre configuré.
+Le plugin pré-enregistre les métadonnées et l'enregistrement en attente de chaque message avant l'admission, stocke les événements `session.inbox.delivered` indexés par ID de boîte (idempotent : une re-livraison ne compte jamais deux fois) et persiste les en attente, récupérés au redémarrage ; les échecs sont journalisés et stockés sous `audit-errors/` au lieu d'être avalés. `bus_audit` affiche ces livraisons. La boîte du serveur se vide avec l'API `/api/session/{id}/inbox` lorsque les messages sont déjà consignés dans le repo. Par défaut, l'historique complet est conservé ; l'option `auditRetention` (0 = illimité) élague les livraisons les plus anciennes (et les enregistrements sent terminaux, meta, cancelled et audit-errors) au-delà du nombre configuré.
