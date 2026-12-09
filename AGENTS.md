@@ -96,7 +96,7 @@ No editar documentación generada ni `node_modules`. `package-lock.json` se actu
 npm run typecheck     # debe dar 0
 npm test              # 42/42
 npm audit             # 0 vulnerabilidades (overrides de glob/minimatch)
-npm pack --dry-run    # 14 archivos, v0.2.0
+npm pack --dry-run    # 15 archivos, v0.3.0
 ```
 
 - `prepublishOnly` ya ejecuta typecheck + tests; no publicar con gates rojos.
