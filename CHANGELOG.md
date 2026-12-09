@@ -4,17 +4,6 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Changed
-
-- Development toolchain adopts `solid-js` 2.x (`^2.0.4`, forced across the tree via
-  `overrides` because `@opentui/solid` 0.9.x still declares peer `^1.9.12`).
-  `npm ci` stays green thanks to the override; the published peer range
-  (`solid-js >=1.9.0`) is unchanged, so host-provided Solid versions keep working.
-  Runtime compatibility of the TUI dialogs under Solid 2 relies on manual dialog
-  checks (there are no automated TUI tests).
-
 ## [0.3.0] - 2026-12-09
 
 ### Changed (breaking)
@@ -40,6 +29,10 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Development toolchain on `solid-js` 2.x (`^2.0.4`, forced across the tree via
+  `overrides` because `@opentui/solid` 0.9.x still declares peer `^1.9.12`);
+  `npm ci` stays green thanks to the override and the published peer range
+  (`solid-js >=1.9.0`) is unchanged, so host-provided Solid versions keep working.
 - Bus management: `bus_create` tool, RPC `use` method, optional `bus` target on RPC
   `setAlias`, and a `buses` list (with members) in RPC `overview`.
 - `/bus-setup` shows the active bus, can switch the active bus, and asks for the
