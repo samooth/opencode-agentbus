@@ -751,6 +751,101 @@ test("E2E hook: el texto de un bus_send real pasa requireEnvelope solo en la ses
   await inst.cleanup();
 });
 
+test("títulos de sesión junto a los alias en overview, directory, status y report", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+
+  const overview = await inst.handlers.overview({}, {});
+  const lead = overview.aliases.find((a: any) => a.alias === "lead");
+  assert.equal(lead.title, "Lead session");
+
+  const directory = inst.tools.get("directory")!.execute;
+  const dirRes = await directory({}, { sessionID: SES_LEAD });
+  assert.match(dirRes.content, /lead → .*Lead session/);
+
+  const status = inst.tools.get("status")!.execute;
+  const statusRes = await status({}, { sessionID: SES_LEAD });
+  assert.match(statusRes.content, /lead \(Lead session\)/);
+
+  const report = await inst.handlers.report({ format: "json" }, {});
+  const data = JSON.parse(report.text);
+  assert.equal(data.aliases.find((a: any) => a.alias === "lead").title, "Lead session");
+  await inst.cleanup();
+});
+
+test("auditoría: títulos from/to, filtro por alias y marca sin metadatos", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "con titulo", body: "b" }, { sessionID: SES_LEAD });
+  const inboxID = shared.promptCalls[0].id;
+  shared.pushEvent({ type: "session.inbox.delivered", data: { sessionID: SES_BEAM, inboxID } });
+  await waitFor(() => [...shared.store.keys()].some((k) => k.includes(`delivered/${inboxID}`)));
+
+  const all = await inst.handlers.audit({ limit: 10 }, {});
+  const entry = all.entries.find((e: any) => e.inboxID === inboxID);
+  assert.equal(entry.fromTitle, "Lead session");
+  assert.equal(entry.toTitle, "Beam session");
+
+  const filtered = await inst.handlers.audit({ limit: 10, alias: "beam" }, {});
+  assert.equal(filtered.entries.length, 1);
+  const none = await inst.handlers.audit({ limit: 10, alias: "nadie" }, {});
+  assert.equal(none.entries.length, 0);
+
+  shared.store.set(`${projectKeyFor("/work/proj")}/delivered/msg_sinmeta`, {
+    at: "2026-01-03T00:00:00.000Z",
+    sessionID: SES_BEAM,
+    inboxID: "msg_sinmeta",
+    id: "",
+    from: "",
+    to: "",
+    type: "",
+    subject: "",
+    metadataMissing: true,
+  });
+  const auditTool = inst.tools.get("audit")!.execute;
+  const toolRes = await auditTool({ limit: 10 }, { sessionID: SES_LEAD });
+  assert.match(toolRes.content, /\(sin metadatos\)/);
+  assert.match(toolRes.content, /lead \(Lead session\) → beam \(Beam session\)/);
+  await inst.cleanup();
+});
+
+test("bus_audit includeCancelled muestra cancelados; bus_errors lista errores recientes primero", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "a cancelar", body: "b" }, { sessionID: SES_LEAD });
+  const inboxID = shared.promptCalls[0].id;
+
+  const auditTool = inst.tools.get("audit")!.execute;
+  const before = await auditTool({ limit: 10, includeCancelled: true }, { sessionID: SES_LEAD });
+  assert.ok(!before.content.includes("CANCELLED"));
+
+  shared.pushEvent({ type: "session.inbox.cancelled", data: { sessionID: SES_BEAM, inboxID } });
+  await waitFor(() => [...shared.store.keys()].some((k) => k.includes(`cancelled/${inboxID}`)));
+  const after = await auditTool({ limit: 10, includeCancelled: true }, { sessionID: SES_LEAD });
+  assert.match(after.content, /CANCELLED/);
+  assert.match(after.content, /a cancelar/);
+
+  const prefix = projectKeyFor("/work/proj");
+  shared.store.set(`${prefix}/audit-errors/e1`, {
+    at: "2026-01-01T00:00:00.000Z", eventType: "session.inbox.delivered", inboxID: "msg_1", error: "error viejo",
+  });
+  shared.store.set(`${prefix}/audit-errors/e2`, {
+    at: "2026-01-02T00:00:00.000Z", eventType: "session.inbox.delivered", inboxID: "msg_2", error: "error nuevo",
+  });
+  const errorsTool = inst.tools.get("errors")!.execute;
+  const res = await errorsTool({ limit: 10 }, { sessionID: SES_LEAD });
+  assert.match(res.content, /Errores de auditoría \(2\)/);
+  assert.ok(res.content.indexOf("error nuevo") < res.content.indexOf("error viejo"), res.content);
+  await inst.cleanup();
+});
+
 test("toolNamespace dinámico llega a las instrucciones; asunto con salto se rechaza", async () => {
   const shared = makeShared();
   const inst = await start(shared, { toolNamespace: "msg", requireEnvelope: false });

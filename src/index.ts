@@ -431,7 +431,13 @@ export default Plugin.define({
     const scanAuditRaw = async (): Promise<Array<{ key: string; value: unknown }>> =>
       scanStored("delivered/");
 
-    const auditEntries = async (limit: number) => {
+    interface AuditFilter {
+      alias?: string;
+      type?: string;
+      sessionID?: string;
+    }
+
+    const auditEntries = async (limit: number, filter: AuditFilter = {}) => {
       const raw = await scanAuditRaw();
       // La misma entrega puede existir con la clave legada (timestamp-random) y con la
       // nueva (inboxID): se deduplica por inboxID del valor, prefiriendo la clave nueva.
@@ -450,22 +456,42 @@ export default Plugin.define({
           rest.push(entry);
         }
       }
-      const entries = [...byInbox.values(), ...rest];
+      let entries = [...byInbox.values(), ...rest];
+      if (filter.alias || filter.type || filter.sessionID) {
+        entries = entries.filter((entry) => {
+          const value =
+            entry.value && typeof entry.value === "object"
+              ? (entry.value as Record<string, unknown>)
+              : {};
+          if (filter.alias && value.from !== filter.alias && value.to !== filter.alias) return false;
+          if (filter.type && value.type !== filter.type) return false;
+          if (filter.sessionID && value.sessionID !== filter.sessionID) return false;
+          return true;
+        });
+      }
+      const titles = await sessionTitleMap();
       return sortAuditEntries(entries, limit).map((entry) => {
         const value =
           entry.value && typeof entry.value === "object"
             ? (entry.value as Record<string, unknown>)
             : {};
+        const from = typeof value.from === "string" ? value.from : "";
+        const to = typeof value.to === "string" ? value.to : "";
+        const fromTitle = titleForName(from, titles);
+        const toTitle = titleForName(to, titles);
         return {
           key: String(entry.key),
           at: typeof value.at === "string" ? value.at : "",
           sessionID: typeof value.sessionID === "string" ? value.sessionID : "",
           inboxID: typeof value.inboxID === "string" ? value.inboxID : "",
           id: typeof value.id === "string" ? value.id : "",
-          from: typeof value.from === "string" ? value.from : "",
-          to: typeof value.to === "string" ? value.to : "",
+          from,
+          to,
           type: typeof value.type === "string" ? value.type : "",
           subject: typeof value.subject === "string" ? value.subject : "",
+          ...(fromTitle ? { fromTitle } : {}),
+          ...(toTitle ? { toTitle } : {}),
+          ...(value.metadataMissing === true ? { metadataMissing: true } : {}),
         };
       });
     };
@@ -655,15 +681,56 @@ export default Plugin.define({
       return sessions;
     };
 
+    /** Mapa sessionID → título de sesión, para mostrar nombres legibles junto a los alias. */
+    const titlesFromSessions = (sessions: SessionSummary[]): Map<string, string> =>
+      new Map(sessions.filter((s) => s.title).map((s) => [s.id, s.title] as const));
+
+    /** Títulos frescos (lista las sesiones); degrada a mapa vacío si no se puede listar. */
+    const sessionTitleMap = async (): Promise<Map<string, string>> => {
+      try {
+        return titlesFromSessions(await listSessions());
+      } catch (error) {
+        console.error("[agentbus] no se pudieron listar sesiones para resolver títulos:", error);
+        return new Map();
+      }
+    };
+
+    /** Títulos desde la caché wizard/sessions (sin llamar a la API de sesiones). */
+    const cachedTitleMap = async (): Promise<Map<string, string>> => {
+      const raw = await readStored("wizard/sessions").catch(() => undefined);
+      const out = new Map<string, string>();
+      if (Array.isArray(raw)) {
+        for (const s of raw as Array<{ id?: unknown; title?: unknown }>) {
+          if (typeof s.id === "string" && typeof s.title === "string" && s.title) out.set(s.id, s.title);
+        }
+      }
+      return out;
+    };
+
+    /** Título de la sesión detrás de un alias (o de un sessionID); undefined si se desconoce o coincide con el nombre. */
+    const titleForName = (name: string, titles: Map<string, string>): string | undefined => {
+      if (!name) return undefined;
+      const id = hasOwn(aliases, name) ? aliases[name] : isValidSessionID(name) ? name : undefined;
+      const title = id ? titles.get(id) : undefined;
+      return title && title !== name ? title : undefined;
+    };
+
+    const withTitle = (name: string, titles: Map<string, string>): string => {
+      const title = titleForName(name, titles);
+      return title ? `${name} (${title})` : name;
+    };
+
     const reportText = async (format: "md" | "json"): Promise<string> => {
       await refreshCurrentBus();
       await loadPersistedPending();
+      const titles = await sessionTitleMap();
       const aliasRows = Object.entries(aliases)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([alias, id]) => ({
           alias,
           sessionID: id,
           role: hasOwn(roles, alias) ? roles[alias] : "dev",
+          ...(titles.get(id) ? { title: titles.get(id) } : {}),
         }));
       const auditErrors = await auditErrorSummary();
       const data = {
@@ -689,7 +756,11 @@ export default Plugin.define({
         `Versión de esquema: **${data.schemaVersion}**`,
         "",
         "## Alias y roles",
-        ...data.aliases.map((a) => `- **${a.alias}** (${a.role}) → \`${a.sessionID}\``),
+        ...data.aliases.map(
+          (a) =>
+            `- **${a.alias}** (${a.role}) → \`${a.sessionID}\`` +
+            (a.title && a.title !== a.alias ? ` · "${a.title}"` : ""),
+        ),
         "",
         "## Contadores",
         `- enviados: ${data.counters.sent}`,
@@ -702,10 +773,12 @@ export default Plugin.define({
             : ""),
         "",
         "## Últimas entregas",
-        ...data.audit.map(
-          (a) =>
-            `- \`${a.at}\` · ${a.from || "?"} → ${a.to || a.sessionID || "?"} · ${a.type || "INFO"} · ${a.subject || "(sin asunto)"} · \`${a.id || "-"}\``,
-        ),
+        ...data.audit.map((a) => {
+          const fromLabel = a.from ? (a.fromTitle ? `${a.from} (${a.fromTitle})` : a.from) : "?";
+          const toName = a.to || a.sessionID || "";
+          const toLabel = toName ? (a.toTitle ? `${toName} (${a.toTitle})` : toName) : "?";
+          return `- \`${a.at}\` · ${fromLabel} → ${toLabel} · ${a.type || "INFO"} · ${a.subject || "(sin asunto)"} · \`${a.id || "-"}\``;
+        }),
       ];
       return lines.join("\n");
     };
@@ -734,12 +807,16 @@ export default Plugin.define({
         ? Object.entries(aliases).find(([alias, id]) => id === sessionID && isValidAliasName(alias))?.[0]
         : undefined;
 
-    const aliasList = async (): Promise<string> => {
+    const aliasList = async (titles?: Map<string, string>): Promise<string> => {
       await refreshCurrentBus();
+      const map = titles ?? (await cachedTitleMap());
       return (
         Object.entries(aliases)
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([alias, id]) => `  ${alias} → ${id}`)
+          .map(([alias, id]) => {
+            const title = map.get(id);
+            return `  ${alias} → ${id}` + (title && title !== alias ? ` · ${title}` : "");
+          })
           .join("\n") || "  (sin alias: usa " + `${NS}_alias` + " para registrar uno)"
       );
     };
@@ -965,14 +1042,24 @@ export default Plugin.define({
         input: { type: "object", properties: {}, additionalProperties: false },
         options: { namespace: NS, codemode: true },
         execute: async (): Promise<ToolResult> => {
-          const lines = [`Aliases:\n${await aliasList()}`, "", "Sesiones del proyecto:"];
+          let sessions: SessionSummary[] = [];
+          let listError: unknown;
           try {
-            const sessions = await listSessions();
+            sessions = await listSessions();
+          } catch (error) {
+            listError = error;
+          }
+          const lines = [
+            `Aliases:\n${await aliasList(titlesFromSessions(sessions))}`,
+            "",
+            "Sesiones del proyecto:",
+          ];
+          if (listError !== undefined) {
+            lines.push(`  (no se pudo listar: ${String(listError)})`);
+          } else {
             for (const session of sessions) {
               lines.push(`  ${session.id} | ${session.title}`);
             }
-          } catch (error) {
-            lines.push(`  (no se pudo listar: ${String(error)})`);
           }
           return { content: lines.join("\n") };
         },
@@ -1305,11 +1392,13 @@ export default Plugin.define({
         input: { type: "object", properties: {}, additionalProperties: false },
         options: { namespace: NS, codemode: true },
         execute: async (): Promise<ToolResult> => {
+          await refreshCurrentBus();
           await loadPersistedPending();
+          const titles = await sessionTitleMap();
           if (pending.size === 0) return { content: "(sin mensajes pendientes)" };
           const lines = [...pending.values()]
             .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
-            .map((p) => `  ${p.id} → ${p.to} · ${p.subject}${p.inboxID ? ` · inbox ${p.inboxID}` : ""}`);
+            .map((p) => `  ${p.id} → ${withTitle(p.to, titles)} · ${p.subject}${p.inboxID ? ` · inbox ${p.inboxID}` : ""}`);
           return { content: `Pendientes (${pending.size}):\n${lines.join("\n")}` };
         },
       });
@@ -1324,11 +1413,12 @@ export default Plugin.define({
           await refreshCurrentBus();
           await loadPersistedPending();
           const auditErrors = await auditErrorSummary();
+          const titles = await sessionTitleMap();
           const lines = [
             `agentbus ${PLUGIN_VERSION} — ACTIVO`,
             `bus activo: ${currentBus}`,
             `directorio: ${directory}`,
-            `alias (${Object.keys(aliases).length}): ${Object.keys(aliases).join(", ") || "-"}`,
+            `alias (${Object.keys(aliases).length}): ${Object.keys(aliases).map((a) => withTitle(a, titles)).join(", ") || "-"}`,
             `delivery por defecto: ${options.defaultDelivery}`,
             `enviados: ${await readCounter("stats/sent")}`,
             `entregados (evento): ${await readCounter("stats/delivered")}`,
@@ -1348,7 +1438,105 @@ export default Plugin.define({
 
       editor.add({
         name: "audit",
-        description: "Devuelve el registro de mensajes entregados capturados por el plugin.",
+        description:
+          "Devuelve el registro de mensajes entregados (y cancelados si se pide) capturados por el plugin, con títulos de sesión. Filtros opcionales: alias, type, sessionID.",
+        input: {
+          type: "object",
+          properties: {
+            limit: { type: "number" },
+            alias: { type: "string", description: "Solo entregas desde/hacia este alias o sessionID" },
+            type: { type: "string", description: "Solo entregas de este TYPE" },
+            sessionID: { type: "string", description: "Solo entregas a esta sesión destino" },
+            includeCancelled: { type: "boolean", description: "Incluir también mensajes cancelados" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as {
+            limit?: unknown;
+            alias?: unknown;
+            type?: unknown;
+            sessionID?: unknown;
+            includeCancelled?: unknown;
+          };
+          const bounded = boundedLimit(args.limit, 10);
+          if ("error" in bounded) {
+            return toolError("El límite debe ser un número finito (se acota entre 1 y 100).", bounded.error);
+          }
+          const filter: AuditFilter = {
+            alias: typeof args.alias === "string" && args.alias ? args.alias : undefined,
+            type: typeof args.type === "string" && args.type ? args.type : undefined,
+            sessionID: typeof args.sessionID === "string" && args.sessionID ? args.sessionID : undefined,
+          };
+          interface AuditLine {
+            at: string;
+            from: string;
+            to: string;
+            fromTitle?: string;
+            toTitle?: string;
+            type: string;
+            subject: string;
+            id: string;
+            inboxID: string;
+            sessionID: string;
+            metadataMissing?: boolean;
+          }
+          const delivered = await auditEntries(bounded.limit, filter);
+          let rows: AuditLine[] = delivered.map((e) => ({ ...e }));
+          if (args.includeCancelled === true) {
+            const titles = await cachedTitleMap();
+            const cancelled = await scanStored("cancelled/");
+            const cancelledRows: AuditLine[] = cancelled.map((entry) => {
+              const value =
+                entry.value && typeof entry.value === "object"
+                  ? (entry.value as Record<string, unknown>)
+                  : {};
+              const str = (k: string) => (typeof value[k] === "string" ? (value[k] as string) : "");
+              const fromTitle = titleForName(str("from"), titles);
+              const toTitle = titleForName(str("to"), titles);
+              return {
+                at: str("at"),
+                from: str("from"),
+                to: str("to"),
+                ...(fromTitle ? { fromTitle } : {}),
+                ...(toTitle ? { toTitle } : {}),
+                type: "CANCELLED",
+                subject: str("subject"),
+                id: str("id"),
+                inboxID: str("inboxID"),
+                sessionID: str("sessionID"),
+              };
+            });
+            rows = [...rows, ...cancelledRows]
+              .filter(
+                (r) =>
+                  (!filter.alias || r.from === filter.alias || r.to === filter.alias) &&
+                  (!filter.type || r.type === filter.type) &&
+                  (!filter.sessionID || r.sessionID === filter.sessionID),
+              )
+              .sort((a, b) => b.at.localeCompare(a.at))
+              .slice(0, bounded.limit);
+          }
+          const format = (e: AuditLine): string => {
+            const fromLabel = e.from ? (e.fromTitle ? `${e.from} (${e.fromTitle})` : e.from) : "?";
+            const toName = e.to || e.sessionID || "";
+            const toLabel = toName ? (e.toTitle ? `${toName} (${e.toTitle})` : toName) : "?";
+            return (
+              `${e.at} · ${fromLabel} → ${toLabel} · ${e.type || "INFO"} · ${e.subject || "(sin asunto)"} · ${e.id || "-"}` +
+              (e.inboxID ? ` · inbox ${e.inboxID}` : "") +
+              (e.metadataMissing ? " · (sin metadatos)" : "")
+            );
+          };
+          return {
+            content: rows.length ? rows.map(format).join("\n") : "(sin entregas registradas)",
+          };
+        },
+      });
+
+      editor.add({
+        name: "errors",
+        description: "Muestra los errores de auditoría registrados por el plugin (más recientes primero).",
         input: {
           type: "object",
           properties: { limit: { type: "number" } },
@@ -1360,17 +1548,20 @@ export default Plugin.define({
           if ("error" in bounded) {
             return toolError("El límite debe ser un número finito (se acota entre 1 y 100).", bounded.error);
           }
-          const entries = await auditEntries(bounded.limit);
-          return {
-            content: entries.length
-              ? entries
-                  .map(
-                    (e) =>
-                      `${e.at} · ${e.from || "?"} → ${e.to || e.sessionID || "?"} · ${e.type || "INFO"} · ${e.subject || "(sin asunto)"} · ${e.id || "-"}`,
-                  )
-                  .join("\n")
-              : "(sin entregas registradas)",
-          };
+          const entries = await scanStored("audit-errors/");
+          if (entries.length === 0) return { content: "(sin errores de auditoría registrados)" };
+          const sorted = [...entries].sort(
+            (a, b) => entryAt(b).localeCompare(entryAt(a)) || b.key.localeCompare(a.key),
+          );
+          const lines = sorted.slice(0, bounded.limit).map((entry) => {
+            const value =
+              entry.value && typeof entry.value === "object"
+                ? (entry.value as Record<string, unknown>)
+                : {};
+            const str = (k: string) => (typeof value[k] === "string" ? (value[k] as string) : "");
+            return `${entryAt(entry) || "?"} · ${str("eventType") || "?"} · inbox ${str("inboxID") || "-"} · ${str("error") || "(sin detalle)"}`;
+          });
+          return { content: `Errores de auditoría (${entries.length}):\n${lines.join("\n")}` };
         },
       });
     });
@@ -1485,6 +1676,7 @@ export default Plugin.define({
         await refreshCurrentBus();
         await loadPersistedPending();
         const sessions = await listSessions();
+        const titles = titlesFromSessions(sessions);
         return {
           directory,
           currentBus,
@@ -1495,6 +1687,7 @@ export default Plugin.define({
               alias,
               sessionID: id,
               role: hasOwn(roles, alias) ? roles[alias] : "dev",
+              ...(titles.get(id) ? { title: titles.get(id) } : {}),
             })),
           buses: (await listBuses().catch((error) => {
             console.error("[agentbus] no se pudieron listar los buses:", error);
@@ -1575,10 +1768,15 @@ export default Plugin.define({
         return { ok: removed };
       },
       audit: async (input) => {
-        const limit = typeof (input as { limit?: unknown })?.limit === "number"
-          ? Number((input as { limit: number }).limit)
-          : 10;
-        return { entries: await auditEntries(limit) };
+        const args = input as { limit?: unknown; alias?: unknown; type?: unknown; sessionID?: unknown };
+        const limit = typeof args.limit === "number" ? Number(args.limit) : 10;
+        return {
+          entries: await auditEntries(limit, {
+            alias: typeof args.alias === "string" && args.alias ? args.alias : undefined,
+            type: typeof args.type === "string" && args.type ? args.type : undefined,
+            sessionID: typeof args.sessionID === "string" && args.sessionID ? args.sessionID : undefined,
+          }),
+        };
       },
       report: async (input) => {
         const format = (input as { format?: string })?.format === "json" ? "json" : "md";

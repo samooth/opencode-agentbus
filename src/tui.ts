@@ -100,9 +100,13 @@ async function configure(context: any, bus: BusClient): Promise<void> {
       continue;
     }
     if (choice === "view") {
-      const lines = overview.aliases.map(
-        (a: any) => `${a.alias} (${a.role}) → ${a.sessionID}`,
+      const titleById = new Map<string, string>(
+        (overview.sessions as Array<{ id: string; title: string }>).map((s) => [s.id, s.title]),
       );
+      const lines = overview.aliases.map((a: any) => {
+        const title = typeof a.title === "string" && a.title ? a.title : titleById.get(a.sessionID);
+        return `${a.alias} (${a.role}) → ${a.sessionID}` + (title && title !== a.alias ? ` · ${title}` : "");
+      });
       await context.ui.dialog.alert({
         title: "Agent Bus · alias",
         message: lines.length ? lines.join("\n") : "Sin alias. Añade una sesión para empezar.",
@@ -120,9 +124,22 @@ async function configure(context: any, bus: BusClient): Promise<void> {
         await context.ui.dialog.alert({ title: "Agent Bus", message: "No hay alias conectados." });
         continue;
       }
+      const titleById = new Map<string, string>(
+        (overview.sessions as Array<{ id: string; title: string }>).map((s) => [s.id, s.title]),
+      );
       const alias = await context.ui.dialog.select({
         title: "Alias a desconectar",
-        options: names.map((name: string) => ({ title: name, value: name })),
+        options: names.map((name: string) => {
+          const entry = (overview.aliases as Array<{ alias: string; sessionID: string; title?: string }>).find(
+            (a) => a.alias === name,
+          );
+          const title = entry?.title || (entry ? titleById.get(entry.sessionID) : undefined);
+          return {
+            title: title && title !== name ? `${name} (${title})` : name,
+            value: name,
+            description: entry?.sessionID ?? "",
+          };
+        }),
       });
       if (!alias) continue;
       let disconnected: any;
@@ -256,7 +273,7 @@ async function configure(context: any, bus: BusClient): Promise<void> {
     }
     context.ui.toast.show({
       title: "Agent Bus",
-      message: `${alias} (${role}) → ${sessionID.slice(0, 18)}… guardado en el bus ${targetBus}`,
+      message: `${alias} (${role}) → ${(overview.sessions as Array<{ id: string; title: string }>).find((s) => s.id === sessionID)?.title || `${sessionID.slice(0, 18)}…`} guardado en el bus ${targetBus}`,
       variant: "success",
     });
   }

@@ -77,7 +77,8 @@ If you do not pass `aliases`, register them at runtime with `bus_alias`. To obta
 | `bus_alias` | Register alias → session ID (persistent) |
 | `bus_disconnect` | Disconnect an alias from the active bus (or from `bus` if provided); fails if the alias is absent |
 | `bus_status` | Healthcheck: active, aliases, counters, pending, audit errors and configuration |
-| `bus_audit` | Show deliveries captured by the plugin |
+| `bus_audit` | Show deliveries captured by the plugin, with session titles (filters: `alias`, `type`, `sessionID`; optional `includeCancelled`) |
+| `bus_errors` | Show recorded plugin audit errors (most recent first) |
 | `bus_connect` | Connect a session to a named shared bus with alias and role |
 | `bus_use` | Select the active bus for this project (fails without changes if the bus does not exist) |
 | `bus_buses` | List named buses and their members |

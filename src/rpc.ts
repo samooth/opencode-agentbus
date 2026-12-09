@@ -7,6 +7,7 @@ const aliasSchema = {
     alias: { type: "string" },
     sessionID: { type: "string" },
     role: { type: "string" },
+    title: { type: "string" },
   },
   required: ["alias", "sessionID", "role"],
   additionalProperties: false,
@@ -56,6 +57,9 @@ const auditSchema = {
     to: { type: "string" },
     type: { type: "string" },
     subject: { type: "string" },
+    fromTitle: { type: "string" },
+    toTitle: { type: "string" },
+    metadataMissing: { type: "boolean" },
   },
   required: ["key", "at"],
   additionalProperties: false,
@@ -160,7 +164,12 @@ export const AgentBus = Rpc.define({
     audit: {
       input: {
         type: "object",
-        properties: { limit: { type: "number" } },
+        properties: {
+          limit: { type: "number" },
+          alias: { type: "string" },
+          type: { type: "string" },
+          sessionID: { type: "string" },
+        },
         additionalProperties: false,
       },
       output: {

@@ -74,7 +74,8 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 | `bus_alias` | 注册别名 → session ID（持久化） |
 | `bus_disconnect` | 从当前总线（或指定的 `bus`）断开某个别名；别名不存在时失败 |
 | `bus_status` | 健康检查：当前状态、别名、计数器、待处理项、审计错误和配置 |
-| `bus_audit` | 查看插件捕获的投递记录 |
+| `bus_audit` | 查看插件捕获的投递记录（含会话标题；筛选：`alias`、`type`、`sessionID`；可选 `includeCancelled`） |
+| `bus_errors` | 查看插件记录的审计错误（最新优先） |
 | `bus_connect` | 将会话连接到具名共享总线，指定别名和角色 |
 | `bus_use` | 选择本项目的当前总线（总线不存在时失败且不改变当前状态） |
 | `bus_buses` | 列出具名总线及其成员 |

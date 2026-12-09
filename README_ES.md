@@ -77,7 +77,8 @@ Si no pasas `aliases`, regístralos en caliente con `bus_alias`. Para obtener lo
 | `bus_alias` | Registrar alias → session ID (persistente) |
 | `bus_disconnect` | Desconectar un alias del bus activo (o del indicado en `bus`); falla si el alias no existe |
 | `bus_status` | Healthcheck: activo, alias, contadores, pendientes, errores de auditoría y configuración |
-| `bus_audit` | Ver entregas capturadas por el plugin |
+| `bus_audit` | Ver entregas capturadas por el plugin, con títulos de sesión (filtros: `alias`, `type`, `sessionID`; `includeCancelled` opcional) |
+| `bus_errors` | Ver errores de auditoría registrados por el plugin (más recientes primero) |
 | `bus_connect` | Conectar una sesión a un bus con nombre, con alias y rol |
 | `bus_use` | Seleccionar el bus activo de este proyecto (falla sin cambios si el bus no existe) |
 | `bus_buses` | Listar los buses con nombre y sus miembros |

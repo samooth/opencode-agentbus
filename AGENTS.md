@@ -71,7 +71,7 @@ Comandos slash (solo estos tres):
 | `/bus-report` | diálogo con bus activo, alias/roles, contadores y entregas |
 
 Herramientas Code Mode (`bus_*`): `send`, `read`, `inbox`, `directory`, `alias`, `setup`,
-`disconnect`, `status`, `audit`, `connect`, `use`, `buses`.
+`disconnect`, `status`, `audit`, `connect`, `use`, `buses`, `create`, `errors`.
 
 La auditoría registra `from`, `to`, `type`, `subject`, `id`, `inboxID` y timestamp de cada entrega.
 Un mensaje en cola puede aparecer tarde si la sesión destino está ocupada; eso es normal.
@@ -94,7 +94,7 @@ No editar documentación generada ni `node_modules`. `package-lock.json` se actu
 
 ```bash
 npm run typecheck     # debe dar 0
-npm test              # 42/42
+npm test              # 45/45
 npm audit             # 0 vulnerabilidades (overrides de glob/minimatch)
 npm pack --dry-run    # 15 archivos, v0.3.0
 ```
