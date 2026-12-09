@@ -164,7 +164,7 @@ npm run typecheck
 npm test
 ```
 
-Requiere `@opencode/plugin` 2.4.1. El buzón pendiente del servidor no está expuesto en el SDK del plugin: `bus_read` devuelve el texto completo de los mensajes del bus entregados desde la transcripción (por defecto los últimos 8, `limit` acotado a 1–100), y `bus_inbox` lista el registro persistido de pendientes del propio plugin (recuperado al reiniciar), no el buzón del servidor; para vaciar el buzón del servidor usa la API HTTP `DELETE /api/session/{id}/inbox/{inboxID}`. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse, y un sobre compuesto localmente debe llevar como `FROM` a la sesión que compone. Las mutaciones de estado compartido se serializan en el proceso; la API de storage no ofrece atomicidad entre procesos, así que no se promete garantía entre procesos.
+Requiere `@opencode/plugin` 2.4.6. El buzón pendiente del servidor no está expuesto en el SDK del plugin: `bus_read` devuelve el texto completo de los mensajes del bus entregados desde la transcripción (por defecto los últimos 8, `limit` acotado a 1–100), y `bus_inbox` lista el registro persistido de pendientes del propio plugin (recuperado al reiniciar), no el buzón del servidor; para vaciar el buzón del servidor usa la API HTTP `DELETE /api/session/{id}/inbox/{inboxID}`. Con `requireEnvelope: true`, los prompts que no son sobres válidos se rechazan en lugar de envolverse, y un sobre compuesto localmente debe llevar como `FROM` a la sesión que compone. Las mutaciones de estado compartido se serializan en el proceso; la API de storage no ofrece atomicidad entre procesos, así que no se promete garantía entre procesos.
 
 
 ## Solución de problemas

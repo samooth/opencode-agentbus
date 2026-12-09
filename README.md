@@ -163,7 +163,7 @@ npm run typecheck
 npm test
 ```
 
-Requires `@opencode/plugin` 2.4.1. The pending server inbox is not exposed in the plugin SDK: `bus_read` returns the full text of delivered bus messages from the transcript (default last 8, `limit` clamped to 1–100), and `bus_inbox` lists the plugin's own persisted pending registry (recovered on restart), not the server inbox; to drain the server inbox use the HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`. With `requireEnvelope: true`, prompts that are not valid bus envelopes are rejected instead of being wrapped, and a locally composed envelope must carry the composing session as `FROM`. Shared-state mutations are serialized in-process; the storage API offers no cross-process atomicity, so no cross-process guarantee is made.
+Requires `@opencode/plugin` 2.4.6. The pending server inbox is not exposed in the plugin SDK: `bus_read` returns the full text of delivered bus messages from the transcript (default last 8, `limit` clamped to 1–100), and `bus_inbox` lists the plugin's own persisted pending registry (recovered on restart), not the server inbox; to drain the server inbox use the HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`. With `requireEnvelope: true`, prompts that are not valid bus envelopes are rejected instead of being wrapped, and a locally composed envelope must carry the composing session as `FROM`. Shared-state mutations are serialized in-process; the storage API offers no cross-process atomicity, so no cross-process guarantee is made.
 
 
 ## Troubleshooting

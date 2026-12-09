@@ -146,7 +146,7 @@ npm run typecheck
 npm test
 ```
 
-需要 `@opencode/plugin` 2.4.1。服务端待处理收件箱未在插件 SDK 中暴露：`bus_read` 从转录记录返回已投递总线消息的全文（默认最近 8 条，`limit` 限制在 1–100），`bus_inbox` 列出的是插件自身的持久化待处理登记（重启后恢复），不是服务端收件箱；要清空服务端收件箱，请使用 HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝而不是被包装，本地组成的信封其 `FROM` 必须是组成该消息的会话。共享状态的变更在进程内串行化；存储 API 不提供跨进程原子性，因此不做跨进程保证。
+需要 `@opencode/plugin` 2.4.6。服务端待处理收件箱未在插件 SDK 中暴露：`bus_read` 从转录记录返回已投递总线消息的全文（默认最近 8 条，`limit` 限制在 1–100），`bus_inbox` 列出的是插件自身的持久化待处理登记（重启后恢复），不是服务端收件箱；要清空服务端收件箱，请使用 HTTP API `DELETE /api/session/{id}/inbox/{inboxID}`。启用 `requireEnvelope: true` 时，不是有效信封的 prompt 会被拒绝而不是被包装，本地组成的信封其 `FROM` 必须是组成该消息的会话。共享状态的变更在进程内串行化；存储 API 不提供跨进程原子性，因此不做跨进程保证。
 
 
 ## 故障排查

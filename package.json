@@ -28,7 +28,7 @@
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.1"
+    "@opencode/plugin": "2.4.6"
   },
   "devDependencies": {
     "@opentui/core": "^0.9.9",
