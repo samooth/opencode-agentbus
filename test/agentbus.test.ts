@@ -39,6 +39,7 @@ function makeShared() {
     // Cola de eventos que el test empuja hacia los suscriptores.
     eventQueue: [] as any[],
     eventWaiters: [] as Array<() => void>,
+    promptIdOverride: undefined as string | undefined,
     pushEvent(ev: any) {
       this.eventQueue.push(ev);
       this.eventWaiters.splice(0).forEach((w) => w());
@@ -130,7 +131,7 @@ async function start(shared: Shared, options: Record<string, unknown> = {}, dire
         // Foto de qué claves de auditoría existían ya al admitir el prompt.
         const metaBefore = input?.id ? shared.store.has([...shared.store.keys()].find((k) => k.endsWith(`meta/${input.id}`)) ?? "") : false;
         shared.promptCalls.push({ ...input, metaExistedBefore: metaBefore });
-        return { id: input?.id ?? `msg_mock${shared.promptCalls.length}` };
+        return { id: shared.promptIdOverride ?? input?.id ?? `msg_mock${shared.promptCalls.length}` };
       },
       async list(input?: { limit?: number; cursor?: string }) {
         const limit = input?.limit ?? 100;
@@ -706,6 +707,47 @@ test("bus_status muestra el resumen de audit-errors", async () => {
   const res = await status({}, { sessionID: SES_LEAD });
   assert.match(res.content, /errores de auditoría: 1/);
   assert.match(res.content, /boom de auditoría/);
+  await inst.cleanup();
+});
+
+test("E2E identidad: si el servidor devuelve otro inboxID, se reconcilian meta/pending/audit", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  shared.promptIdOverride = "msg_server999";
+  const send = inst.tools.get("send")!.execute;
+  const res = await send({ to: "beam", type: "INFO", subject: "identidad", body: "b" }, { sessionID: SES_LEAD });
+  assert.equal(res.metadata?.error, undefined, JSON.stringify(res));
+  assert.equal(res.metadata.inboxID, "msg_server999");
+  const proposed = shared.promptCalls[0].id;
+  assert.notEqual(proposed, "msg_server999");
+  assert.ok(shared.store.has([...shared.store.keys()].find((k) => k.endsWith(`meta/msg_server999`)) ?? "__none__"));
+  assert.ok(shared.store.has([...shared.store.keys()].find((k) => k.endsWith(`pending/msg_server999`)) ?? "__none__"));
+  assert.equal([...shared.store.keys()].some((k) => k.endsWith(`pending/${proposed}`)), false);
+
+  shared.pushEvent({ type: "session.inbox.delivered", data: { sessionID: SES_BEAM, inboxID: "msg_server999" } });
+  await waitFor(() => [...shared.store.keys()].some((k) => k.includes("delivered/msg_server999")));
+  const audit = await inst.handlers.audit({ limit: 5 }, {});
+  assert.equal(audit.entries[0].inboxID, "msg_server999");
+  assert.equal(audit.entries[0].subject, "identidad");
+  assert.equal(audit.entries[0].from, "lead");
+  await inst.cleanup();
+});
+
+test("E2E hook: el texto de un bus_send real pasa requireEnvelope solo en la sesión destino", async () => {
+  const shared = makeShared();
+  const inst = await start(shared, { requireEnvelope: true });
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  const res = await send({ to: "beam", type: "INFO", subject: "hook", body: "b" }, { sessionID: SES_LEAD });
+  assert.equal(res.metadata?.error, undefined, JSON.stringify(res));
+  const text = shared.promptCalls[0].text as string;
+  const hook = inst.hooks.get("prompt");
+
+  // Entrega al buzón destino: válida aunque FROM sea otro agente.
+  await hook({ sessionID: SES_BEAM, prompt: { text } });
+  // Tercera sesión sin relación: ni destino ni remitente → sender_mismatch.
+  await assert.rejects(() => hook({ sessionID: SES_THIRD, prompt: { text } }), /sender_mismatch/);
   await inst.cleanup();
 });
 
