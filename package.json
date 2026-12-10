@@ -1,6 +1,6 @@
 {
   "name": "opencode-agentbus",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Portable agent-to-agent messaging protocol for OpenCode V2 sessions",
   "type": "module",
   "license": "MIT",

@@ -103,6 +103,7 @@ export const AgentBus = Rpc.define({
           sessionID: { type: "string" },
           role: { type: "string" },
           bus: { type: "string" },
+          force: { type: "boolean" },
         },
         required: ["alias", "sessionID", "role"],
         additionalProperties: false,
@@ -118,6 +119,7 @@ export const AgentBus = Rpc.define({
         invalid_session: validationErrorSchema,
         invalid_role: validationErrorSchema,
         invalid_bus: validationErrorSchema,
+        alias_conflict: validationErrorSchema,
       },
     },
     use: {

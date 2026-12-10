@@ -57,6 +57,7 @@ Opciones:
       "registerCommands": true,
       "audit": true,
       "auditRetention": 0,
+      "rulesLocale": "es",
       "toolNamespace": "bus"
     }
   }]

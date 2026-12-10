@@ -17,7 +17,7 @@ import {
   sortAuditEntries,
 } from "./protocol.js";
 
-export const PLUGIN_VERSION = "0.3.0";
+export const PLUGIN_VERSION = "0.4.0";
 
 interface PendingMessage {
   id: string;
@@ -52,6 +52,8 @@ interface BusOptions {
   auditRetention?: number;
   /** Días tras los que un pendiente no entregado expira. Default 7; 0 = sin expiración. */
   pendingTtlDays?: number;
+  /** Locale de las reglas inyectadas en contexto: "es" (default) o "en". */
+  rulesLocale?: "es" | "en";
 }
 
 const hasOwn = (obj: object, key: string): boolean =>
@@ -106,7 +108,17 @@ function flag(raw: boolean | undefined, fallback: boolean): boolean {
   return raw === undefined ? fallback : Boolean(raw);
 }
 
-function buildRules(ns: string): string {
+function buildRules(ns: string, locale: "es" | "en" = "es"): string {
+  if (locale === "en") {
+    return (
+      `AGENT BUS (plugin opencode-agentbus) — transport only; the source of truth is the project's decision file. ` +
+      `Use ${ns}_* to talk to other agents (${ns}_send to send); do not forward prompts through the human. ` +
+      `Envelope: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. One message = one subject; ` +
+      `confirm with REPORT + replyTo; misrouted → CORRECCIÓN with supersedes and steer ` +
+      `(steer only for CORRECCIÓN/ALERT). Before sending an update, check your pending messages in the same thread (${ns}_inbox/${ns}_peek) and do not duplicate if one is already pending; coalesce with supersedes "auto". One message per unit, not per event. Verify every message against the real state (git log/status, project board) before acting: the envelope is a hint, not the truth. The coordination source of truth is the project board/file; the bus only notifies. ` +
+      `Do NOT poll the inbox or write monitoring-loop entries: the prompt is injected directly into the session and wakes it. Stay idle until a message arrives; use ${ns}_read only on demand. Do not change models on rate limits without permission.`
+    );
+  }
   const antiPolling = ANTI_POLLING_RULE.replace("bus_read", `${ns}_read`);
   return (
     `AGENT BUS (plugin opencode-agentbus) — SOLO transporte; la fuente de verdad es el archivo de decisiones del proyecto. ` +
@@ -202,9 +214,10 @@ export default Plugin.define({
               rawOptions.pendingTtlDays >= 0
             ? Math.floor(rawOptions.pendingTtlDays)
             : 7,
+      rulesLocale: rawOptions.rulesLocale === "en" ? "en" : "es",
     };
     const NS = options.toolNamespace;
-    const RULES = buildRules(NS);
+    const RULES = buildRules(NS, options.rulesLocale);
 
     const directory = ctx.location.directory;
     const projectKey = projectKeyFor(directory);
@@ -319,6 +332,7 @@ export default Plugin.define({
       sessionID: string,
       role: string,
       activate = false,
+      force = false,
     ): Promise<void> => {
       await withLock(gk(`buses/${name}`), async () => {
         let members = await readMembersRaw(name);
@@ -330,6 +344,13 @@ export default Plugin.define({
               members[existing] = { sessionID: id, role: roles[existing] ?? "dev" };
             }
           }
+        }
+        const existing = hasOwn(members, alias) ? members[alias] : undefined;
+        if (existing && existing.sessionID !== sessionID && !force) {
+          throw Object.assign(
+            new Error(`El alias ${alias} ya apunta a otra sesión (${existing.sessionID})`),
+            { code: "alias_conflict" },
+          );
         }
         members[alias] = { sessionID, role };
         await ctx.storage.set(gk(`buses/${name}`), members);
@@ -419,6 +440,9 @@ export default Plugin.define({
       out.sort((a, b) => a.name.localeCompare(b.name));
       return out;
     };
+
+    const isAliasConflict = (error: unknown): boolean =>
+      !!(error && typeof error === "object" && (error as { code?: unknown }).code === "alias_conflict");
 
     const validateRegistration = (
       alias: unknown,
@@ -1408,9 +1432,34 @@ export default Plugin.define({
           });
           for (const idx of byUnit.values()) chosen.add(idx);
           const selected = parsedList.filter((_, i) => chosen.has(i)).slice(-bounded.limit);
-          // Recibos de lectura: primera lectura de cada mensaje devuelto.
-          const reader = isValidSessionID(caller) ? caller : "unknown";
+          // Marca histórica: si el AS-OF del mensaje no coincide con el HEAD actual
+          // del repo, se avisa antes del texto (el sobre es una pista, no la verdad).
+          const currentHead = gitHeadShort();
+          const renderRead = (item: (typeof selected)[number]): string => {
+            const sha = item.parsed.asOf?.split("@")[1];
+            return sha && currentHead && sha !== currentHead
+              ? `[asOf ${sha} ≠ HEAD ${currentHead}: histórico, verifica el estado actual]\n${item.text}`
+              : item.text;
+          };
+          // Cap de salida: mensajes enteros hasta ~32k caracteres; el resto se
+          // anuncia truncado y no cuenta como leído.
+          const OUTPUT_CAP = 32_768;
+          const included: Array<{ item: (typeof selected)[number]; rendered: string }> = [];
+          let totalChars = 0;
+          let outputTruncated = false;
           for (const item of selected) {
+            const rendered = renderRead(item);
+            const add = included.length === 0 ? rendered.length : rendered.length + 2;
+            if (included.length > 0 && totalChars + add > OUTPUT_CAP) {
+              outputTruncated = true;
+              break;
+            }
+            included.push({ item, rendered });
+            totalChars += add;
+          }
+          // Recibos de lectura: primera lectura de cada mensaje efectivamente devuelto.
+          const reader = isValidSessionID(caller) ? caller : "unknown";
+          for (const { item } of included) {
             try {
               const readKey = `read/${item.parsed.id}`;
               if ((await ctx.storage.get(sk(readKey))) === undefined) {
@@ -1427,19 +1476,11 @@ export default Plugin.define({
           await bump("stats/read").catch((error) => {
             console.error("[agentbus] bump de stats/read falló:", error);
           });
-          // Marca histórica: si el AS-OF del mensaje no coincide con el HEAD actual
-          // del repo, se avisa antes del texto (el sobre es una pista, no la verdad).
-          const currentHead = gitHeadShort();
-          const renderRead = (item: (typeof selected)[number]): string => {
-            const sha = item.parsed.asOf?.split("@")[1];
-            return sha && currentHead && sha !== currentHead
-              ? `[asOf ${sha} ≠ HEAD ${currentHead}: histórico, verifica el estado actual]\n${item.text}`
-              : item.text;
-          };
           return {
             content:
-              selected.length > 0
-                ? selected.map(renderRead).join("\n\n")
+              included.length > 0
+                ? included.map((x) => x.rendered).join("\n\n") +
+                  (outputTruncated ? "\n\n…[salida truncada: lee con un limit menor]" : "")
                 : "(sin mensajes de bus entregados)",
           };
         },
@@ -1454,6 +1495,7 @@ export default Plugin.define({
             alias: { type: "string" },
             sessionID: { type: "string" },
             role: { type: "string", description: "P. ej. lead | dev | reviewer (default: dev)" },
+            force: { type: "boolean", description: "Reasignar el alias aunque apunte a otra sesión (default: false)" },
           },
           required: ["alias", "sessionID"],
           additionalProperties: false,
@@ -1474,8 +1516,21 @@ export default Plugin.define({
           }
           const role = typeof args.role === "string" ? args.role : "dev";
           try {
-            await registerAliasInBus(currentBus, args.alias as string, args.sessionID as string, role);
+            await registerAliasInBus(
+              currentBus,
+              args.alias as string,
+              args.sessionID as string,
+              role,
+              false,
+              (args as { force?: unknown }).force === true,
+            );
           } catch (error) {
+            if (isAliasConflict(error)) {
+              return toolError(
+                `Alias en conflicto: ${String(args.alias)} ya apunta a otra sesión; repite con force:true para reasignarlo.`,
+                "alias_conflict",
+              );
+            }
             return toolError(`No se pudo guardar el alias: ${String(error)}`, "storage_error");
           }
           await emitChanged("alias");
@@ -1493,6 +1548,7 @@ export default Plugin.define({
             alias: { type: "string" },
             role: { type: "string", description: "lead | dev | reviewer" },
             sessionID: { type: "string", description: "Default: la sesión que llama" },
+            force: { type: "boolean", description: "Reasignar el alias aunque apunte a otra sesión (default: false)" },
           },
           required: ["bus", "alias", "role"],
           additionalProperties: false,
@@ -1516,8 +1572,21 @@ export default Plugin.define({
           }
           const role = args.role as string;
           try {
-            await registerAliasInBus(args.bus, args.alias as string, sessionID as string, role, true);
+            await registerAliasInBus(
+              args.bus,
+              args.alias as string,
+              sessionID as string,
+              role,
+              true,
+              (args as { force?: unknown }).force === true,
+            );
           } catch (error) {
+            if (isAliasConflict(error)) {
+              return toolError(
+                `Alias en conflicto: ${String(args.alias)} ya apunta a otra sesión; repite con force:true para reasignarlo.`,
+                "alias_conflict",
+              );
+            }
             return toolError(`No se pudo conectar al bus: ${String(error)}`, "storage_error");
           }
           await emitChanged("bus");
@@ -1630,6 +1699,7 @@ export default Plugin.define({
             index: { type: "number", description: "Alternativa: número de una lista cacheada (ver wizard/sessions)" },
             alias: { type: "string" },
             role: { type: "string", description: "lead | dev | reviewer" },
+            force: { type: "boolean", description: "Reasignar el alias aunque apunte a otra sesión (default: false)" },
           },
           required: ["alias", "role"],
           additionalProperties: false,
@@ -1666,8 +1736,21 @@ export default Plugin.define({
             title = chosen.title || chosen.id;
           }
           try {
-            await registerAliasInBus(currentBus, args.alias, sessionID, args.role);
+            await registerAliasInBus(
+              currentBus,
+              args.alias,
+              sessionID,
+              args.role,
+              false,
+              (args as { force?: unknown }).force === true,
+            );
           } catch (error) {
+            if (isAliasConflict(error)) {
+              return toolError(
+                `Alias en conflicto: ${String(args.alias)} ya apunta a otra sesión; repite con force:true para reasignarlo.`,
+                "alias_conflict",
+              );
+            }
             return toolError(`No se pudo guardar el alias: ${String(error)}`, "storage_error");
           }
           await emitChanged("alias");
@@ -2146,7 +2229,11 @@ export default Plugin.define({
             try {
               await registerAliasInBus(bus, alias, sessionID as unknown as string, role, true);
             } catch (error) {
-              await fail(`No se pudo conectar al bus '${bus}': ${String(error)}`);
+              await fail(
+                isAliasConflict(error)
+                  ? `El alias ${alias} ya apunta a otra sesión en el bus '${bus}'. Para reasignarlo usa la herramienta bus_connect con force:true.`
+                  : `No se pudo conectar al bus '${bus}': ${String(error)}`,
+              );
               return;
             }
             await emitChanged("bus");
@@ -2196,7 +2283,7 @@ export default Plugin.define({
         } as never;
       },
       setAlias: async (input, context) => {
-        const args = input as { alias: unknown; sessionID: unknown; role: unknown; bus?: unknown };
+        const args = input as { alias: unknown; sessionID: unknown; role: unknown; bus?: unknown; force?: unknown };
         const targetBus = typeof args.bus === "string" && args.bus ? args.bus : currentBus;
         if (!isValidBusName(targetBus)) {
           return context.error(
@@ -2216,12 +2303,25 @@ export default Plugin.define({
                 : `Rol no válido (${String(args.role)}): usa un token corto sin espacios.`;
           return context.error(invalid, message, { code: invalid });
         }
-        await registerAliasInBus(
-          targetBus,
-          args.alias as string,
-          args.sessionID as string,
-          typeof args.role === "string" && args.role ? args.role : "dev",
-        );
+        try {
+          await registerAliasInBus(
+            targetBus,
+            args.alias as string,
+            args.sessionID as string,
+            typeof args.role === "string" && args.role ? args.role : "dev",
+            false,
+            args.force === true,
+          );
+        } catch (error) {
+          if (isAliasConflict(error)) {
+            return context.error(
+              "alias_conflict",
+              `El alias ${String(args.alias)} ya apunta a otra sesión; repite con force:true para reasignarlo.`,
+              { code: "alias_conflict" },
+            );
+          }
+          throw error;
+        }
         await emitChanged("alias");
         return { ok: true };
       },

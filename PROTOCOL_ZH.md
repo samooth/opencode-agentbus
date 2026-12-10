@@ -28,7 +28,7 @@
 - `queue`（默认）：消息在收件箱中等待，当 agent 完成当前工作后逐条投递。
 - `steer`：中断正在进行的工作。仅用于 `CORRECCIÓN` 和 `ALERT`。
 
-工具 `bus_send` 接受 `steer: true` 以选择优先级；其他类型会被拒绝而非静默降级，`defaultDelivery: "steer"` 也不会对非优先类型强制优先投递。发送者始终是调用会话——没有 `from` 参数。同一线程的状态更新应使用 `supersedes: "auto"` 合并，而不是重复排队；待处理消息在 `pendingTtlDays`（默认 7，0 禁用）后过期，并可 peek、drain 或 cancel（不投递）。使用 `quiet: true` 时消息会被接纳但不唤醒目标会话（在其下一次自然回合投递）；`supersedes: "auto"` 未显式给出 `threadId` 时会从发送者+接收者+主题派生。`bus_read` 会将 `AS-OF` 的 HEAD 与当前仓库 HEAD 不一致的消息标记为历史消息。
+工具 `bus_send` 接受 `steer: true` 以选择优先级；其他类型会被拒绝而非静默降级，`defaultDelivery: "steer"` 也不会对非优先类型强制优先投递。发送者始终是调用会话——没有 `from` 参数。同一线程的状态更新应使用 `supersedes: "auto"` 合并，而不是重复排队；待处理消息在 `pendingTtlDays`（默认 7，0 禁用）后过期，并可 peek、drain 或 cancel（不投递）。使用 `quiet: true` 时消息会被接纳但不唤醒目标会话（在其下一次自然回合投递）；`supersedes: "auto"` 未显式给出 `threadId` 时会从发送者+接收者+主题派生。`bus_read` 会将 `AS-OF` 的 HEAD 与当前仓库 HEAD 不一致的消息标记为历史消息。消息有上限（主题 ≤500 字符、正文 ≤64 KiB），超限会被拒绝；将已绑定到其他会话的别名重新注册需要 `force: true`。
 
 ## 4. 规则
 

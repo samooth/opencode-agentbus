@@ -4,7 +4,7 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-11
 
 ### Added
 
@@ -25,6 +25,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
   cancel agree across plugin instances (no phantom pendings).
 - `bus_read` flags messages whose `AS-OF` HEAD no longer matches the current
   repo HEAD as historical.
+- Message size caps: subjects over 500 chars and bodies over 64 KiB are rejected;
+  `bus_read` output is capped (32k chars, truncation marker, receipts only for
+  what was actually shown).
+- Alias reassignment to a different session requires `force: true`
+  (`alias_conflict` error otherwise) across tools, RPC and `/bus-setup`
+  (with a confirmation dialog).
+- `rulesLocale: "en"` option for English injected rules (default Spanish).
 
 ### Fixed
 

@@ -55,6 +55,7 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
       "registerCommands": true,
       "audit": true,
       "auditRetention": 0,
+      "rulesLocale": "es",
       "toolNamespace": "bus"
     }
   }]

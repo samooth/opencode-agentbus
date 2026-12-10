@@ -481,7 +481,7 @@ test("overview sin `self` inventado y con parentID; report con schemaVersion rea
 
   const report = await inst.handlers.report({ format: "json" }, {});
   const data = JSON.parse(report.text);
-  assert.equal(data.schemaVersion, "0.3.0");
+  assert.equal(data.schemaVersion, "0.4.0");
   assert.equal("schemaHash" in data, false);
 });
 
@@ -1157,6 +1157,100 @@ test("bus_read marca histórico si el AS-OF no coincide con el HEAD actual", asy
   const res = await read({ who: "beam" }, { sessionID: SES_LEAD });
   assert.match(res.content, /\[asOf deadbee ≠ HEAD [0-9a-f]{7}: histórico/);
   await inst.cleanup();
+});
+
+test("bus_send rechaza subject/body sobre los caps sin enviar", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  const bigSubject = await send(
+    { to: "beam", type: "INFO", subject: "x".repeat(501), body: "b" },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(bigSubject.metadata?.error, "invalid_message");
+  const bigBody = await send(
+    { to: "beam", type: "INFO", subject: "s", body: "a".repeat(65_537) },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(bigBody.metadata?.error, "invalid_message");
+  assert.equal(shared.promptCalls.length, 0);
+  await inst.cleanup();
+});
+
+test("bus_read capa la salida total (32k) con marca y recibos solo de lo mostrado", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const m1 = envelope({ from: "lead", to: "beam", type: "INFO", subject: "uno", body: "a".repeat(20_000) });
+  const m2 = envelope({ from: "lead", to: "beam", type: "INFO", subject: "dos", body: "b".repeat(20_000) });
+  shared.messages[SES_BEAM] = [
+    { type: "user", text: m1.text },
+    { type: "user", text: m2.text },
+  ];
+  const read = inst.tools.get("read")!.execute;
+  const res = await read({ who: "beam", limit: 8 }, { sessionID: SES_BEAM });
+  assert.ok(res.content.length <= 32_768 + 80, `len=${res.content.length}`);
+  assert.match(res.content, /salida truncada/);
+  assert.ok(res.content.includes("a".repeat(100)));
+  assert.ok([...shared.store.keys()].some((k) => k.includes(`/read/${m1.id}`)));
+  assert.ok(![...shared.store.keys()].some((k) => k.includes(`/read/${m2.id}`)));
+  await inst.cleanup();
+});
+
+test("conflicto de alias: reasignar a otra sesión exige force (tool y RPC)", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const alias = inst.tools.get("alias")!.execute;
+
+  // Misma sesión: sin fricción.
+  const same = await alias({ alias: "lead", sessionID: SES_LEAD, role: "lead" }, { sessionID: SES_LEAD });
+  assert.equal(same.metadata?.error, undefined, JSON.stringify(same));
+
+  // Otra sesión sin force: conflicto, sin cambio.
+  const conflict = await alias({ alias: "lead", sessionID: SES_BEAM, role: "dev" }, { sessionID: SES_LEAD });
+  assert.equal(conflict.metadata?.error, "alias_conflict");
+
+  // Con force: reasigna y los envíos a lead van a la nueva sesión.
+  const forced = await alias(
+    { alias: "lead", sessionID: SES_BEAM, role: "dev", force: true },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(forced.metadata?.error, undefined, JSON.stringify(forced));
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "lead", type: "INFO", subject: "s", body: "b" }, { sessionID: SES_BEAM });
+  assert.equal(shared.promptCalls[shared.promptCalls.length - 1].sessionID, SES_BEAM);
+
+  const ctx = { error: (type: string, message: string, data: unknown) => ({ type, message, data }) };
+  const rpcConflict = await inst.handlers.setAlias(
+    { alias: "lead", sessionID: SES_THIRD, role: "dev" }, ctx,
+  );
+  assert.equal(rpcConflict.type, "alias_conflict");
+  const rpcForced = await inst.handlers.setAlias(
+    { alias: "lead", sessionID: SES_THIRD, role: "dev", force: true }, ctx,
+  );
+  assert.deepEqual(rpcForced, { ok: true });
+  await inst.cleanup();
+});
+
+test("rulesLocale en: las reglas inyectadas salen en inglés; locale inválido cae a es", async () => {
+  const sharedEn = makeShared();
+  const en = await start(sharedEn, { rulesLocale: "en" });
+  const evEn: any = { system: [] };
+  await en.hooks.get("context")(evEn);
+  const textEn = evEn.system.map((s: any) => s.text).join("\n");
+  assert.match(textEn, /transport only/);
+  assert.match(textEn, /Do NOT poll/);
+  assert.ok(!textEn.includes("SOLO transporte"));
+  await en.cleanup();
+
+  const sharedFr = makeShared();
+  const fr = await start(sharedFr, { rulesLocale: "fr" });
+  const evFr: any = { system: [] };
+  await fr.hooks.get("context")(evFr);
+  assert.match(evFr.system.map((s: any) => s.text).join("\n"), /SOLO transporte/);
+  await fr.cleanup();
 });
 
 test("toolNamespace dinámico llega a las instrucciones; asunto con salto se rechaza", async () => {

@@ -164,8 +164,14 @@ export function envelope(input: EnvelopeInput): Envelope {
   if (typeof input.subject !== "string" || !input.subject.trim() || CONTROL.test(input.subject)) {
     throw new TypeError("envelope: subject debe ser una sola línea no vacía sin caracteres de control");
   }
+  if (input.subject.length > 500) {
+    throw new TypeError(`envelope: subject supera el máximo de 500 caracteres (${input.subject.length})`);
+  }
   if (typeof input.body !== "string") {
     throw new TypeError("envelope: body debe ser una cadena");
+  }
+  if (new TextEncoder().encode(input.body).length > 65_536) {
+    throw new TypeError("envelope: body supera el máximo de 64 KiB; adjunta un fichero y referencia su ruta");
   }
   const now = input.now ?? new Date();
   if (Number.isNaN(now.getTime())) throw new TypeError("envelope: fecha inválida");

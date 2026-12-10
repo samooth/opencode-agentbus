@@ -441,8 +441,25 @@ async function configure(context: any, bus: BusClient): Promise<void> {
         continue;
       }
     } catch (error) {
-      await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(error) });
-      continue;
+      const e = error as any;
+      const isConflict =
+        e?.type === "alias_conflict" || e?.data?.code === "alias_conflict" || describe(error).includes("alias_conflict");
+      if (!isConflict) {
+        await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(error) });
+        continue;
+      }
+      const overwrite = await context.ui.dialog.confirm({
+        title: "Alias ocupado",
+        message: `${alias} ya apunta a otra sesión.\n¿Sobrescribirlo con la sesión elegida?`,
+        label: { confirm: "Sobrescribir", cancel: "Cancelar" },
+      });
+      if (!overwrite) continue;
+      try {
+        await bus.setAlias({ alias, sessionID, role, bus: targetBus, force: true });
+      } catch (forceError) {
+        await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(forceError) });
+        continue;
+      }
     }
     context.ui.toast.show({
       title: "Agent Bus",

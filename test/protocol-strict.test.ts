@@ -55,6 +55,14 @@ test("sobre con THREAD/UNIT/SEQ/AS-OF hace round-trip y se valida", () => {
   assert.throws(() => envelope({ ...base, asOf: "2026-12-09@abc1234" }));
 });
 
+test("caps: subject >500 y body >64KiB se rechazan; en el límite pasan", () => {
+  const base = { from: "lead", to: "beam", type: "INFO" as const, subject: "s", body: "b" };
+  assert.throws(() => envelope({ ...base, subject: "x".repeat(501) }));
+  assert.throws(() => envelope({ ...base, body: "a".repeat(65_537) }));
+  assert.equal(envelope({ ...base, subject: "x".repeat(500) }).id.length > 0, true);
+  assert.equal(envelope({ ...base, body: "a".repeat(65_536) }).text.length > 65_536, true);
+});
+
 test("makeId lleva sufijo de 8 hex del UUID (no Math.random)", () => {
   assert.match(makeId(), /^MSG-\d+-\d+-[0-9a-z]+-[0-9a-f]{8}$/);
 });
