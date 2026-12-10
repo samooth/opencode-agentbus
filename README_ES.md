@@ -73,6 +73,9 @@ Si no pasas `aliases`, regístralos en caliente con `bus_alias`. Para obtener lo
 | `bus_send` | Enviar mensaje con sobre (remitente = sesión que llama; `steer: true` solo para `CORRECCIÓN`/`ALERT`, rechazado en otros tipos) |
 | `bus_read` | Leer el texto completo de los mensajes del bus ya entregados en una sesión (el alias debe existir; `limit` 1–100, por defecto 8) |
 | `bus_inbox` | Listar mensajes del registro persistido de pendientes del plugin, aún no entregados (bajo demanda, sin polling) |
+| `bus_peek` | Ver los cuerpos de los mensajes pendientes (aún no entregados) |
+| `bus_drain` | Retirar pendientes sin entregarlos |
+| `bus_cancel` | Retirar un pendiente por ID o por hilo |
 | `bus_directory` | Listar alias y sesiones del proyecto |
 | `bus_alias` | Registrar alias → session ID (persistente) |
 | `bus_disconnect` | Desconectar un alias del bus activo (o del indicado en `bus`); falla si el alias no existe |
@@ -101,7 +104,7 @@ la conversación y no consumen inferencia.
   `dev` o `reviewer`). El mismo diálogo permite ver los alias actuales, ver el informe completo y
   desconectar un alias. Se excluyen los subagentes, se marcan las sesiones ya conectadas y el orden
   es estable.
-- **`/bus-report`** — estado completo: bus activo, alias/roles, contadores y entregas recientes.
+- **`/bus-report`** — estado completo: bus activo, alias/roles, contadores y entregas recientes (resumen compacto en texto plano con fechas en el diálogo; elige una entrega para ver su mensaje completo; informe completo en `.opencode/agentbus-report.md`).
   `audit` es el subconjunto de entregas de este informe.
 
 `/bus-connect <bus> <alias> <rol>` conecta la sesión que llama a un bus con nombre compartido.
@@ -142,7 +145,7 @@ proyecto. Las entradas por proyecto guardadas con la clave legada anterior se si
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. Campos de cabecera opcionales: `THREAD <token>`, `UNIT <token>`, `SEQ <n>`, `AS-OF <iso>@<sha>`.
 
 ## Reglas de oro
 

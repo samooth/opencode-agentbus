@@ -179,6 +179,28 @@ export const AgentBus = Rpc.define({
         additionalProperties: false,
       },
     },
+    message: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          id: { type: "string" },
+        },
+        required: ["sessionID", "id"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { text: { type: "string" } },
+        required: ["text"],
+        additionalProperties: false,
+      },
+      errors: {
+        invalid_session: validationErrorSchema,
+        invalid_id: validationErrorSchema,
+        not_found: validationErrorSchema,
+      },
+    },
     report: {
       input: {
         type: "object",

@@ -24,7 +24,7 @@ Todo mensaje empieza por una línea con el nombre de quien habla:
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. (al parsear también se acepta `CORRECCION` sin acento). El sobre se valida estrictamente (asunto en una sola línea, sin inyección de cabecera en nombres ni IDs, firma final coincidente con `FROM`); con `requireEnvelope`, los sobres mal formados se rechazan en lugar de reescribirse o reatribuirse.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. Campos de cabecera opcionales: `THREAD <token>`, `UNIT <token>`, `SEQ <n>`, `AS-OF <iso>@<sha>`. (al parsear también se acepta `CORRECCION` sin acento). El sobre se valida estrictamente (asunto en una sola línea, sin inyección de cabecera en nombres ni IDs, firma final coincidente con `FROM`); con `requireEnvelope`, los sobres mal formados se rechazan en lugar de reescribirse o reatribuirse.
 
 ## 3. Entrega
 
@@ -32,7 +32,7 @@ Todo mensaje empieza por una línea con el nombre de quien habla:
   termina su trabajo actual.
 - `steer`: interrumpe el trabajo en curso. Solo para `CORRECCIÓN` y `ALERT`.
 
-La herramienta `bus_send` acepta `steer: true` para elegir prioridad; lo rechaza en otros tipos en lugar de degradarlo en silencio, y `defaultDelivery: "steer"` tampoco impone prioridad a tipos no prioritarios. El remitente es siempre la sesión que llama: no existe argumento `from`.
+La herramienta `bus_send` acepta `steer: true` para elegir prioridad; lo rechaza en otros tipos en lugar de degradarlo en silencio, y `defaultDelivery: "steer"` tampoco impone prioridad a tipos no prioritarios. El remitente es siempre la sesión que llama: no existe argumento `from`. Las actualizaciones de estado del mismo hilo deben coalescerse con `supersedes: "auto"` en vez de encolar duplicados; los pendientes expiran tras `pendingTtlDays` (7 por defecto, 0 desactiva) y pueden verse (peek), drenarse o cancelarse sin entregar. Con `quiet: true` el mensaje se admite sin despertar a la sesión destino (llega en su próximo turno natural); `supersedes: "auto"` sin `threadId` explícito deriva uno del par+asunto. `bus_read` marca como históricos los mensajes cuyo HEAD de `AS-OF` ya no coincide con el actual.
 
 ## 4. Reglas
 
@@ -60,4 +60,4 @@ Cada agente mantiene su propia cola (por ejemplo `docs/LEAD_QUEUE.md`) con ítem
 
 ## 6. Historial y auditoría
 
-El plugin pre-registra los metadatos y el registro pendiente de cada mensaje antes de admitirlo, guarda los eventos `session.inbox.delivered` indexados por ID de buzón (idempotente: una reentrega nunca cuenta dos veces) y persiste los pendientes, que se recuperan al reiniciar; los fallos se registran y guardan en `audit-errors/` en lugar de tragarse. `bus_audit` muestra esas entregas. El buzón del servidor se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo. Por defecto el historial se conserva entero; la opción `auditRetention` (0 = sin límite) poda las entregas más antiguas (y los registros sent terminales, meta, cancelled y audit-errors) más allá del conteo configurado. Las vistas de auditoría y estado resuelven los alias a títulos de sesión cuando se conocen; `bus_audit` acepta filtros `alias`/`type`/`sessionID` e `includeCancelled`, y `bus_errors` lista los fallos de auditoría registrados.
+El plugin pre-registra los metadatos y el registro pendiente de cada mensaje antes de admitirlo, guarda los eventos `session.inbox.delivered` indexados por ID de buzón (idempotente: una reentrega nunca cuenta dos veces) y persiste los pendientes, que se recuperan al reiniciar; los fallos se registran y guardan en `audit-errors/` en lugar de tragarse. `bus_audit` muestra esas entregas. El buzón del servidor se vacía con la API `/api/session/{id}/inbox` cuando los mensajes ya están registrados en el repo. Por defecto el historial se conserva entero; la opción `auditRetention` (0 = sin límite) poda las entregas más antiguas (y los registros sent terminales, meta, cancelled y audit-errors) más allá del conteo configurado. Las vistas de auditoría y estado resuelven los alias a títulos de sesión cuando se conocen; `bus_audit` acepta filtros `alias`/`type`/`sessionID` e `includeCancelled`, y `bus_errors` lista los fallos de auditoría registrados. Los informes listan solo entregas del bus y cuentan aparte las entregas fuera del bus (sin metadatos); el diálogo de la TUI muestra un resumen compacto en texto plano (xlarge) y el informe Markdown completo se escribe en `.opencode/agentbus-report.md`. La lista del informe es interactiva: al elegir una entrega se muestra su mensaje completo.

@@ -2,7 +2,7 @@ import { Plugin, Skill } from "@opencode/plugin";
 import { AgentBus } from "./rpc.js";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
   ANTI_POLLING_RULE,
@@ -27,6 +27,12 @@ interface PendingMessage {
   subject: string;
   inboxID?: string;
   at: string;
+  sessionID?: string;
+  threadId?: string;
+  unitId?: string;
+  seq?: number;
+  asOf?: string;
+  body?: string;
 }
 
 type Delivery = "queue" | "steer";
@@ -44,6 +50,8 @@ interface BusOptions {
   toolNamespace?: string;
   /** Si es > 0, conserva como máximo ese número de entregas auditadas (las más recientes). 0 = sin poda. */
   auditRetention?: number;
+  /** Días tras los que un pendiente no entregado expira. Default 7; 0 = sin expiración. */
+  pendingTtlDays?: number;
 }
 
 const hasOwn = (obj: object, key: string): boolean =>
@@ -105,7 +113,7 @@ function buildRules(ns: string): string {
     `Usa ${ns}_* para hablar con otros agentes (${ns}_send para enviar); no reenvíes prompts por el humano. ` +
     `Sobre: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. Un mensaje = un asunto; ` +
     `confirma con REPORT + replyTo; mal enrutado → CORRECCIÓN con supersedes y steer ` +
-    `(steer solo para CORRECCIÓN y ALERT). ${antiPolling} No cambies modelos por rate limit sin permiso.`
+    `(steer solo para CORRECCIÓN y ALERT). Antes de enviar una actualización, mira tus pendientes del mismo hilo (${ns}_inbox/${ns}_peek) y no dupliques si ya hay uno sin entregar; coalesce con supersedes "auto". Un mensaje por unidad, no por evento. Verifica todo mensaje contra el estado real (git log/status, tablero del proyecto) antes de actuar: el sobre es una pista, no la verdad. La fuente de verdad de coordinación es el tablero/archivo del proyecto; el bus solo notifica. ${antiPolling} No cambies modelos por rate limit sin permiso.`
   );
 }
 
@@ -186,6 +194,14 @@ export default Plugin.define({
         rawOptions.auditRetention > 0
           ? Math.floor(rawOptions.auditRetention)
           : 0,
+      pendingTtlDays:
+        rawOptions.pendingTtlDays === undefined
+          ? 7
+          : typeof rawOptions.pendingTtlDays === "number" &&
+              Number.isFinite(rawOptions.pendingTtlDays) &&
+              rawOptions.pendingTtlDays >= 0
+            ? Math.floor(rawOptions.pendingTtlDays)
+            : 7,
     };
     const NS = options.toolNamespace;
     const RULES = buildRules(NS);
@@ -428,6 +444,73 @@ export default Plugin.define({
       });
     };
 
+    /** Siguiente seq monotónico por (remitente, unidad), serializado en proceso. */
+    const nextSeq = async (from: string, unit: string): Promise<number> => {
+      const key = `seq/${from}/${unit}`;
+      return withLock(`counter:${sk(key)}`, async () => {
+        const next = (await readCounter(key)) + 1;
+        await ctx.storage.set(sk(key), next);
+        return next;
+      });
+    };
+
+    /** SHA corto del HEAD del repo subiendo desde el directorio del proyecto; undefined si no se puede resolver. */
+    const gitHeadShort = (): string | undefined => {
+      try {
+        let dir = path.resolve(directory);
+        for (let depth = 0; depth < 8; depth += 1) {
+          const dotGit = path.join(dir, ".git");
+          if (existsSync(dotGit)) {
+            let gitDir = dotGit;
+            try {
+              const text = readFileSync(dotGit, "utf8");
+              const m = /^gitdir:\s*(.+)$/m.exec(text);
+              if (m) gitDir = path.resolve(dir, m[1]!.trim());
+            } catch {
+              // .git como directorio: se usa tal cual.
+            }
+            const head = readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+            const refMatch = /^ref:\s*(.+)$/.exec(head);
+            if (!refMatch) return /^[0-9a-f]{7,40}$/i.test(head) ? head.slice(0, 7) : undefined;
+            const ref = refMatch[1]!;
+            const refPath = path.join(gitDir, ref);
+            if (existsSync(refPath)) {
+              const sha = readFileSync(refPath, "utf8").trim();
+              return /^[0-9a-f]{7,40}$/i.test(sha) ? sha.slice(0, 7) : undefined;
+            }
+            const packed = readFileSync(path.join(gitDir, "packed-refs"), "utf8").split("\n");
+            for (const line of packed) {
+              if (line.endsWith(` ${ref}`)) return line.slice(0, 7);
+            }
+            return undefined;
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    };
+
+    /**
+     * Intenta retirar el ítem del inbox del servidor si la API del plugin lo expusiera
+     * en runtime (los tipos actuales no lo incluyen). Best-effort: el marcado local manda.
+     */
+    const tryCancelInbox = async (sessionID?: string, inboxID?: string): Promise<boolean> => {
+      if (!sessionID || !inboxID) return false;
+      try {
+        const inbox = (ctx.session as any)?.inbox;
+        if (typeof inbox?.cancel !== "function") return false;
+        await inbox.cancel({ sessionID, inboxID });
+        return true;
+      } catch (error) {
+        console.error("[agentbus] la cancelación en el inbox del servidor falló (se marca en local):", error);
+        return false;
+      }
+    };
+
     const scanAuditRaw = async (): Promise<Array<{ key: string; value: unknown }>> =>
       scanStored("delivered/");
 
@@ -437,10 +520,10 @@ export default Plugin.define({
       sessionID?: string;
     }
 
-    const auditEntries = async (limit: number, filter: AuditFilter = {}) => {
-      const raw = await scanAuditRaw();
-      // La misma entrega puede existir con la clave legada (timestamp-random) y con la
-      // nueva (inboxID): se deduplica por inboxID del valor, prefiriendo la clave nueva.
+    /** Deduplica entregas legacy/nueva por inboxID del valor, prefiriendo la clave nueva. */
+    const dedupeDeliveries = (
+      raw: Array<{ key: string; value: unknown }>,
+    ): Array<{ key: string; value: unknown }> => {
       const byInbox = new Map<string, { key: string; value: unknown }>();
       const rest: Array<{ key: string; value: unknown }> = [];
       for (const entry of raw) {
@@ -456,7 +539,23 @@ export default Plugin.define({
           rest.push(entry);
         }
       }
-      let entries = [...byInbox.values(), ...rest];
+      return [...byInbox.values(), ...rest];
+    };
+
+    const isBusDelivery = (entry: { value: unknown }): boolean => {
+      if (!entry.value || typeof entry.value !== "object") return false;
+      const value = entry.value as Record<string, unknown>;
+      return typeof value.id === "string" && value.id !== "" && value.metadataMissing !== true;
+    };
+
+    const auditEntries = async (
+      limit: number,
+      filter: AuditFilter = {},
+      opts: { busOnly?: boolean } = {},
+    ) => {
+      const raw = await scanAuditRaw();
+      let entries = dedupeDeliveries(raw);
+      if (opts.busOnly) entries = entries.filter(isBusDelivery);
       if (filter.alias || filter.type || filter.sessionID) {
         entries = entries.filter((entry) => {
           const value =
@@ -494,6 +593,18 @@ export default Plugin.define({
           ...(value.metadataMissing === true ? { metadataMissing: true } : {}),
         };
       });
+    };
+
+    /** Resumen de entregas registradas: del bus (con id) frente a sin metadatos (prompts fuera del bus). */
+    const deliveredSummary = async (): Promise<{ bus: number; sinMetadatos: number }> => {
+      const entries = dedupeDeliveries(await scanAuditRaw());
+      let bus = 0;
+      let sinMetadatos = 0;
+      for (const entry of entries) {
+        if (isBusDelivery(entry)) bus += 1;
+        else sinMetadatos += 1;
+      }
+      return { bus, sinMetadatos };
     };
 
     /** inboxIDs con delivered/cancelled registrado (clave nueva o legada), para recuperación y poda. */
@@ -590,30 +701,68 @@ export default Plugin.define({
         subject: str("subject"),
         inboxID: typeof v.inboxID === "string" ? v.inboxID : fallbackInboxID,
         at: str("at"),
+        ...(str("sessionID") ? { sessionID: str("sessionID") } : {}),
+        ...(str("threadId") ? { threadId: str("threadId") } : {}),
+        ...(str("unitId") ? { unitId: str("unitId") } : {}),
+        ...(typeof v.seq === "number" && Number.isFinite(v.seq) ? { seq: v.seq } : {}),
+        ...(str("asOf") ? { asOf: str("asOf") } : {}),
+        ...(str("body") ? { body: str("body") } : {}),
       };
     };
 
-    /** Carga pendientes persistidos y elimina los ya entregados/cancelados. */
+    /**
+     * Reconstruye el mapa de pendientes desde storage: una sola fuente de verdad
+     * compartida, así inbox/peek/drain/cancel coinciden entre instancias (las
+     * bajas hechas por otra instancia no quedan como entradas fantasma en memoria).
+     * Elimina además los ya entregados/cancelados (también en formato legado).
+     */
     const loadPersistedPending = async (): Promise<void> => {
       const entries = await scanStored("pending/");
-      for (const entry of entries) {
+      const rebuilt = new Map<string, PendingMessage>();
+      const sorted = [...entries].sort((a, b) =>
+        b.key.startsWith(sk("")) === a.key.startsWith(sk("")) ? 0 : b.key.startsWith(sk("")) ? 1 : -1,
+      );
+      for (const entry of sorted) {
         const marker = "pending/";
         const inboxID = entry.key.slice(entry.key.indexOf(marker) + marker.length);
-        if (!inboxID || pending.has(inboxID)) continue;
+        if (!inboxID || rebuilt.has(inboxID)) continue;
         const parsed = parsePendingValue(entry.value, inboxID);
-        if (parsed) pending.set(inboxID, parsed);
+        if (parsed) rebuilt.set(inboxID, parsed);
       }
-      if (pending.size > 0) {
+      if (rebuilt.size > 0) {
         // Terminal también en formato legado (clave timestamp-random): se cruza
         // por inboxID del valor, no solo por clave nueva.
         const terminal = await terminalInboxIDs();
-        for (const inboxID of [...pending.keys()]) {
+        for (const inboxID of [...rebuilt.keys()]) {
           if (terminal.has(inboxID)) {
-            pending.delete(inboxID);
+            rebuilt.delete(inboxID);
             await removeStored(`pending/${inboxID}`);
           }
         }
       }
+      // TTL: un pendiente más viejo que pendingTtlDays expira (se marca en sent/
+      // y se intenta retirar del inbox); 0 desactiva.
+      if (options.pendingTtlDays > 0 && rebuilt.size > 0) {
+        const cutoff = Date.now() - options.pendingTtlDays * 86_400_000;
+        for (const p of [...rebuilt.values()]) {
+          const t = Date.parse(p.at);
+          if (!Number.isFinite(t) || t >= cutoff) continue;
+          const key = p.inboxID ?? p.id;
+          rebuilt.delete(key);
+          await removeStored(`pending/${key}`);
+          await tryCancelInbox(p.sessionID, p.inboxID);
+          try {
+            const sent = (await ctx.storage.get(sk(`sent/${p.id}`))) as Record<string, unknown> | undefined;
+            if (sent && typeof sent === "object") {
+              await ctx.storage.set(sk(`sent/${p.id}`), { ...sent, expired: true } as any);
+            }
+          } catch (error) {
+            console.error(`[agentbus] no se pudo marcar expirado ${p.id}:`, error);
+          }
+        }
+      }
+      pending.clear();
+      for (const [key, value] of rebuilt) pending.set(key, value);
     };
 
     /** Recupera en el arranque pendientes desde `sent/` que nunca llegaron a terminal. */
@@ -627,6 +776,22 @@ export default Plugin.define({
         if (pending.has(v.inboxID) || terminal.has(v.inboxID)) continue;
         const parsed = parsePendingValue(entry.value, v.inboxID);
         if (parsed) pending.set(v.inboxID, parsed);
+      }
+    };
+
+    /** Retira un pendiente del registro local (mapa + storage), intenta cancelarlo en el inbox y marca su sent/. */
+    const withdrawPending = async (p: PendingMessage, mark: Record<string, unknown>): Promise<void> => {
+      const key = p.inboxID ?? p.id;
+      pending.delete(key);
+      await removeStored(`pending/${key}`);
+      await tryCancelInbox(p.sessionID, p.inboxID);
+      try {
+        const sent = (await ctx.storage.get(sk(`sent/${p.id}`))) as Record<string, unknown> | undefined;
+        if (sent && typeof sent === "object") {
+          await ctx.storage.set(sk(`sent/${p.id}`), { ...sent, ...mark } as any);
+        }
+      } catch (error) {
+        console.error(`[agentbus] no se pudo marcar el retiro de ${p.id}:`, error);
       }
     };
 
@@ -720,6 +885,28 @@ export default Plugin.define({
       return title ? `${name} (${title})` : name;
     };
 
+    /**
+     * Textos de un mensaje del contexto: los de usuario llegan con `text` directo
+     * (sin parts); otros llevan `parts[]` (p. ej. assistant). Se leen ambas formas.
+     */
+    const messageTexts = (message: any): string[] => {
+      const out: string[] = [];
+      if (typeof message?.text === "string") out.push(message.text);
+      const parts = message?.parts;
+      if (Array.isArray(parts)) {
+        for (const part of parts) {
+          if (typeof part?.text === "string") out.push(part.text);
+        }
+      }
+      const content = message?.content;
+      if (Array.isArray(content)) {
+        for (const part of content) {
+          if (typeof part?.text === "string") out.push(part.text);
+        }
+      }
+      return out;
+    };
+
     const reportText = async (format: "md" | "json"): Promise<string> => {
       await refreshCurrentBus();
       await loadPersistedPending();
@@ -733,6 +920,7 @@ export default Plugin.define({
           ...(titles.get(id) ? { title: titles.get(id) } : {}),
         }));
       const auditErrors = await auditErrorSummary();
+      const delivered = await deliveredSummary();
       const data = {
         project: directory,
         currentBus,
@@ -744,8 +932,11 @@ export default Plugin.define({
           reads: await readCounter("stats/read"),
           pending: pending.size,
           auditErrors: auditErrors.count,
+          sinMetadatos: delivered.sinMetadatos,
         },
-        audit: await auditEntries(20),
+        // El informe lista solo entregas del bus; las sin metadatos (prompts fuera
+        // del bus) se cuentan aparte en counters.sinMetadatos.
+        audit: (await auditEntries(100, {}, { busOnly: true })).slice(0, 20),
       };
       if (format === "json") return JSON.stringify(data, null, 2);
       const lines = [
@@ -771,6 +962,7 @@ export default Plugin.define({
           (auditErrors.count > 0
             ? ` (último ${auditErrors.lastAt || "?"}: ${auditErrors.lastError || "sin detalle"})`
             : ""),
+        `- entregas sin metadatos (fuera del bus): ${data.counters.sinMetadatos}`,
         "",
         "## Últimas entregas",
         ...data.audit.map((a) => {
@@ -866,8 +1058,12 @@ export default Plugin.define({
             subject: { type: "string" },
             body: { type: "string" },
             steer: { type: "boolean", description: "Entrega prioritaria (solo CORRECCIÓN/ALERT; default: false)" },
+            quiet: { type: "boolean", description: "Entregar sin despertar a la sesión destino (llega en su próximo turno natural)" },
             replyTo: { type: "string", description: "ID del mensaje respondido" },
-            supersedes: { type: "string", description: "ID del mensaje inválido que se anula" },
+            supersedes: { type: "string", description: "ID del mensaje inválido que se anula, o \"auto\" para sustituir los pendientes no entregados del mismo hilo (requiere threadId)" },
+            threadId: { type: "string", description: "Hilo de mensajes (token) para coalescer actualizaciones del mismo asunto" },
+            unitId: { type: "string", description: "ID de unidad de trabajo (token) para deduplicar mensajes de estado" },
+            seq: { type: "number", description: "Secuencia por unidad (entero positivo); si se omite y hay unitId, se asigna automáticamente" },
           },
           required: ["to", "type", "subject", "body"],
           additionalProperties: false,
@@ -880,8 +1076,12 @@ export default Plugin.define({
             subject: unknown;
             body: unknown;
             steer?: unknown;
+            quiet?: unknown;
             replyTo?: unknown;
             supersedes?: unknown;
+            threadId?: unknown;
+            unitId?: unknown;
+            seq?: unknown;
           };
           const callerSessionID = (context as { sessionID?: unknown } | undefined)?.sessionID;
           // Fail-closed: sin una sesión real que llama no hay remitente atribuible.
@@ -907,7 +1107,16 @@ export default Plugin.define({
           ) {
             return toolError("replyTo y supersedes deben ser cadenas (IDs) si se aportan.", "invalid_message");
           }
-          if (args.steer === true && !isSteerType(args.type)) {
+          if (
+            (args.threadId !== undefined && typeof args.threadId !== "string") ||
+            (args.unitId !== undefined && typeof args.unitId !== "string") ||
+            (args.quiet !== undefined && typeof args.quiet !== "boolean") ||
+            (args.seq !== undefined &&
+              (typeof args.seq !== "number" || !Number.isInteger(args.seq) || args.seq < 1))
+          ) {
+            return toolError("threadId/unitId deben ser cadenas y seq un entero positivo, si se aportan.", "invalid_message");
+          }
+{}          if (args.steer === true && !isSteerType(args.type)) {
             return toolError(
               `steer solo está permitido para CORRECCIÓN y ALERT; no para ${args.type}. El mensaje no se envió.`,
               "steer_not_allowed",
@@ -922,6 +1131,39 @@ export default Plugin.define({
             return toolError(`Alias desconocido: ${to}. Aliases:\n${await aliasList()}`, "unknown_alias");
           }
 
+          // Coalescencia por hilo: supersedes "auto" sustituye los pendientes no
+          // entregados del mismo par+hilo (los marcados locales quedan historicos;
+          // la API del plugin no expone cancelacion del inbox del servidor).
+          const threadId = typeof args.threadId === "string" && args.threadId ? args.threadId : undefined;
+          const unitId = typeof args.unitId === "string" && args.unitId ? args.unitId : undefined;
+          // Sin threadId explícito, supersedes "auto" deriva el hilo del par+asunto.
+          const effectiveThreadId =
+            threadId ??
+            (args.supersedes === "auto"
+              ? `auto-${createHash("sha256").update(`${from}|${to}|${args.subject}`).digest("hex").slice(0, 12)}`
+              : undefined);
+          let autoSuperseded: PendingMessage[] = [];
+          let supersedesValue =
+            typeof args.supersedes === "string" && args.supersedes !== "auto" ? args.supersedes : undefined;
+          if (args.supersedes === "auto") {
+            await loadPersistedPending();
+            autoSuperseded = [...pending.values()]
+              .filter(
+                (p) =>
+                  p.from === from &&
+                  p.to === to &&
+                  (p.threadId === effectiveThreadId ||
+                    (!threadId && p.threadId === undefined && p.subject === args.subject)),
+              )
+              .sort((a, b) => a.at.localeCompare(b.at));
+            const latest = autoSuperseded[autoSuperseded.length - 1];
+            if (latest) supersedesValue = latest.id;
+          }
+          const seq =
+            typeof args.seq === "number" ? args.seq : unitId ? await nextSeq(from, unitId) : undefined;
+          const headSha = gitHeadShort();
+          const asOf = headSha ? `${new Date().toISOString()}@${headSha}` : undefined;
+
           let msg;
           try {
             msg = envelope({
@@ -931,7 +1173,11 @@ export default Plugin.define({
               subject: args.subject,
               body: args.body,
               replyTo: typeof args.replyTo === "string" ? args.replyTo : undefined,
-              supersedes: typeof args.supersedes === "string" ? args.supersedes : undefined,
+              supersedes: supersedesValue,
+              threadId: effectiveThreadId,
+              unitId,
+              seq,
+              asOf,
             });
           } catch (error) {
             return toolError(`Mensaje inválido: ${error instanceof Error ? error.message : String(error)}`, "invalid_message");
@@ -944,8 +1190,19 @@ export default Plugin.define({
 
           const at = new Date().toISOString();
           let inboxID = `msg_${randomUUID().replace(/-/g, "")}`;
-          const meta = { id: msg.id, from, to, type: args.type, subject: args.subject, at };
-          const pendingRecord = { ...meta, inboxID, sessionID };
+          const meta = {
+            id: msg.id,
+            from,
+            to,
+            type: args.type,
+            subject: args.subject,
+            at,
+            ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+            ...(unitId ? { unitId } : {}),
+            ...(seq !== undefined ? { seq } : {}),
+            ...(asOf ? { asOf } : {}),
+          };
+          const pendingRecord = { ...meta, inboxID, sessionID, body: args.body };
           try {
             // Auditoría pre-registrada antes de admitir: el evento de entrega ya encuentra meta/pending.
             await ctx.storage.set(sk(`meta/${inboxID}`), meta);
@@ -956,7 +1213,7 @@ export default Plugin.define({
               inboxID,
             });
             await ctx.storage.set(sk(`pending/${inboxID}`), pendingRecord);
-            pending.set(inboxID, { ...meta, inboxID });
+            pending.set(inboxID, { ...meta, inboxID, sessionID, body: args.body });
           } catch (error) {
             console.error("[agentbus] no se pudo pre-registrar la auditoría; mensaje no enviado:", error);
             pending.delete(inboxID);
@@ -975,7 +1232,7 @@ export default Plugin.define({
               id: inboxID,
               text: msg.text,
               delivery,
-              resume: true,
+              resume: args.quiet !== true,
               metadata: { agentbus: { id: msg.id, from, to, type: args.type } },
             });
           } catch (error) {
@@ -1020,6 +1277,22 @@ export default Plugin.define({
             }
           }
 
+          // Coalescencia efectiva tras admitir: los anteriores quedan históricos.
+          for (const old of autoSuperseded) {
+            const oldKey = old.inboxID ?? old.id;
+            pending.delete(oldKey);
+            await removeStored(`pending/${oldKey}`);
+            await tryCancelInbox(old.sessionID ?? sessionID, old.inboxID);
+            try {
+              const sent = (await ctx.storage.get(sk(`sent/${old.id}`))) as Record<string, unknown> | undefined;
+              if (sent && typeof sent === "object") {
+                await ctx.storage.set(sk(`sent/${old.id}`), { ...sent, supersededBy: msg.id });
+              }
+            } catch (error) {
+              console.error(`[agentbus] no se pudo marcar supersedido ${old.id}:`, error);
+            }
+          }
+
           try {
             await bump("stats/sent");
           } catch (error) {
@@ -1031,7 +1304,15 @@ export default Plugin.define({
           }
           return {
             content: `enviado ${msg.id} → ${to} (${args.type}, ${delivery}) · inbox ${inboxID}`,
-            metadata: { id: msg.id, inboxID, delivery },
+            metadata: {
+              id: msg.id,
+              inboxID,
+              delivery,
+              ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+              ...(unitId ? { unitId } : {}),
+              ...(seq !== undefined ? { seq } : {}),
+              ...(autoSuperseded.length > 0 ? { superseded: autoSuperseded.map((p) => p.id) } : {}),
+            },
           };
         },
       });
@@ -1100,20 +1381,65 @@ export default Plugin.define({
             }
           }
           const messages = (await ctx.session.context({ sessionID: sessionID as never })) as any[];
-          const texts: string[] = [];
+          const parsedList: Array<{ parsed: NonNullable<ReturnType<typeof parseEnvelope>>; text: string }> = [];
           for (const message of messages ?? []) {
-            const parts = (message as { parts?: Array<{ type?: string; text?: unknown }> }).parts ?? [];
-            for (const part of parts) {
-              if (typeof part.text === "string" && parseEnvelope(part.text)) texts.push(part.text);
+            for (const text of messageTexts(message)) {
+              const parsed = parseEnvelope(text);
+              if (parsed) parsedList.push({ parsed, text });
+            }
+          }
+          // Dedupe por unitId: se conserva el mensaje de mayor seq (el último si empatan).
+          const chosen = new Set<number>();
+          const byUnit = new Map<string, number>();
+          parsedList.forEach((item, idx) => {
+            const unit = item.parsed.unitId;
+            if (!unit) {
+              chosen.add(idx);
+              return;
+            }
+            const prevIdx = byUnit.get(unit);
+            if (prevIdx === undefined) {
+              byUnit.set(unit, idx);
+              return;
+            }
+            const prevSeq = parsedList[prevIdx]!.parsed.seq ?? -1;
+            const newSeq = item.parsed.seq ?? -1;
+            if (newSeq >= prevSeq) byUnit.set(unit, idx);
+          });
+          for (const idx of byUnit.values()) chosen.add(idx);
+          const selected = parsedList.filter((_, i) => chosen.has(i)).slice(-bounded.limit);
+          // Recibos de lectura: primera lectura de cada mensaje devuelto.
+          const reader = isValidSessionID(caller) ? caller : "unknown";
+          for (const item of selected) {
+            try {
+              const readKey = `read/${item.parsed.id}`;
+              if ((await ctx.storage.get(sk(readKey))) === undefined) {
+                await ctx.storage.set(sk(readKey), {
+                  id: item.parsed.id,
+                  by: reader,
+                  at: new Date().toISOString(),
+                });
+              }
+            } catch (error) {
+              console.error(`[agentbus] no se pudo registrar lectura de ${item.parsed.id}:`, error);
             }
           }
           await bump("stats/read").catch((error) => {
             console.error("[agentbus] bump de stats/read falló:", error);
           });
+          // Marca histórica: si el AS-OF del mensaje no coincide con el HEAD actual
+          // del repo, se avisa antes del texto (el sobre es una pista, no la verdad).
+          const currentHead = gitHeadShort();
+          const renderRead = (item: (typeof selected)[number]): string => {
+            const sha = item.parsed.asOf?.split("@")[1];
+            return sha && currentHead && sha !== currentHead
+              ? `[asOf ${sha} ≠ HEAD ${currentHead}: histórico, verifica el estado actual]\n${item.text}`
+              : item.text;
+          };
           return {
             content:
-              texts.length > 0
-                ? texts.slice(-bounded.limit).join("\n\n")
+              selected.length > 0
+                ? selected.map(renderRead).join("\n\n")
                 : "(sin mensajes de bus entregados)",
           };
         },
@@ -1404,6 +1730,133 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "peek",
+        description:
+          "Muestra los cuerpos de los mensajes pendientes de entrega (sin entregarlos). Filtros opcionales: to (alias), threadId.",
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Solo pendientes hacia este alias o sessionID" },
+            threadId: { type: "string", description: "Solo pendientes de este hilo" },
+            limit: { type: "number", description: "Máximo de mensajes a mostrar (default 8)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { to?: unknown; threadId?: unknown; limit?: unknown };
+          const bounded = boundedLimit(args.limit, 8);
+          if ("error" in bounded) {
+            return toolError("El límite debe ser un número finito (se acota entre 1 y 100).", bounded.error);
+          }
+          await refreshCurrentBus();
+          await loadPersistedPending();
+          const titles = await sessionTitleMap();
+          const toFilter = typeof args.to === "string" && args.to ? normalizeTarget(args.to) : undefined;
+          const threadFilter = typeof args.threadId === "string" && args.threadId ? args.threadId : undefined;
+          const list = [...pending.values()]
+            .filter((p) => (!toFilter || p.to === toFilter) && (!threadFilter || p.threadId === threadFilter))
+            .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
+            .slice(0, bounded.limit);
+          if (list.length === 0) return { content: "(sin mensajes pendientes)" };
+          const blocks = list.map((p) => {
+            const body = p.body ?? "(sin cuerpo registrado: enviado antes de bus_peek)";
+            const shown = body.length > 2000 ? `${body.slice(0, 2000)}…[truncado]` : body;
+            const meta = [
+              p.threadId ? `hilo ${p.threadId}` : "",
+              p.unitId ? `unidad ${p.unitId}${p.seq !== undefined ? ` seq ${p.seq}` : ""}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return `--- ${p.id} · ${withTitle(p.to, titles)} · ${p.type} · ${p.subject}${meta ? ` · ${meta}` : ""}\n${shown}`;
+          });
+          return { content: `Pendientes (${list.length}):\n${blocks.join("\n")}` };
+        },
+      });
+
+      editor.add({
+        name: "drain",
+        description:
+          "Marca pendientes como leídos sin entregarlos: los retira del registro (y del inbox si es posible). Filtros opcionales: to (alias), threadId.",
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Solo drenar pendientes hacia este alias o sessionID" },
+            threadId: { type: "string", description: "Solo drenar pendientes de este hilo" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { to?: unknown; threadId?: unknown };
+          await loadPersistedPending();
+          const toFilter = typeof args.to === "string" && args.to ? normalizeTarget(args.to) : undefined;
+          const threadFilter = typeof args.threadId === "string" && args.threadId ? args.threadId : undefined;
+          const targets = [...pending.values()].filter(
+            (p) => (!toFilter || p.to === toFilter) && (!threadFilter || p.threadId === threadFilter),
+          );
+          if (targets.length === 0) return { content: "(sin mensajes pendientes para drenar)" };
+          for (const p of targets) {
+            await withdrawPending(p, { drained: true });
+          }
+          await emitChanged("inbox");
+          return {
+            content: `Drenados (${targets.length}): ${targets.map((p) => p.id).join(", ")}`,
+          };
+        },
+      });
+
+      editor.add({
+        name: "cancel",
+        description:
+          "Retira un mensaje pendiente concreto sin entregarlo: por id (MSG-…) o por threadId (el más reciente del hilo).",
+        input: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "ID del mensaje pendiente (MSG-…)" },
+            threadId: { type: "string", description: "Hilo: cancela su pendiente más reciente" },
+            to: { type: "string", description: "Filtro adicional por destinatario (con threadId)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: NS, codemode: true },
+        execute: async (input): Promise<ToolResult> => {
+          const args = input as { id?: unknown; threadId?: unknown; to?: unknown };
+          const id = typeof args.id === "string" && args.id ? args.id : undefined;
+          const threadId = typeof args.threadId === "string" && args.threadId ? args.threadId : undefined;
+          if (!id && !threadId) {
+            return toolError("Indica id o threadId del mensaje a cancelar.", "invalid_request");
+          }
+          await loadPersistedPending();
+          let target: PendingMessage | undefined;
+          if (id) {
+            target = [...pending.values()].find((p) => p.id === id);
+            if (!target) {
+              const sent = (await ctx.storage.get(sk(`sent/${id}`))) as Record<string, unknown> | undefined;
+              if (!sent || typeof sent !== "object") {
+                return toolError(`Mensaje no encontrado: ${id}`, "not_found");
+              }
+              return toolError(
+                `El mensaje ${id} ya no está pendiente (entregado, drenado, cancelado o expirado).`,
+                "not_pending",
+              );
+            }
+          } else {
+            const toFilter = typeof args.to === "string" && args.to ? normalizeTarget(args.to) : undefined;
+            target = [...pending.values()]
+              .filter((p) => p.threadId === threadId && (!toFilter || p.to === toFilter))
+              .sort((a, b) => b.at.localeCompare(a.at))[0];
+            if (!target) {
+              return toolError(`Sin pendientes en el hilo ${threadId}`, "not_found");
+            }
+          }
+          await withdrawPending(target, { cancelledByUser: true });
+          await emitChanged("inbox");
+          return { content: `Cancelado ${target.id} → ${target.to} · ${target.subject}` };
+        },
+      });
+
+      editor.add({
         name: "status",
         description:
           "Healthcheck del plugin: versión, alias, contadores enviados/entregados/lecturas y configuración activa.",
@@ -1413,15 +1866,51 @@ export default Plugin.define({
           await refreshCurrentBus();
           await loadPersistedPending();
           const auditErrors = await auditErrorSummary();
+          const delivered = await deliveredSummary();
           const titles = await sessionTitleMap();
+          const sentAll = await scanStored("sent/");
+          const deliveredAll = await scanStored("delivered/");
+          const readAll = await scanStored("read/");
+          const valOf = (e: { value: unknown }): Record<string, unknown> =>
+            e.value && typeof e.value === "object" ? (e.value as Record<string, unknown>) : {};
+          const lastOf = (
+            entries: Array<{ key: string; value: unknown }>,
+            pred: (v: Record<string, unknown>) => boolean,
+          ) =>
+            entries
+              .filter((e) => pred(valOf(e)))
+              .sort((a, b) => entryAt(b).localeCompare(entryAt(a)) || b.key.localeCompare(a.key))[0];
+          const fmtWhen = (e?: { key: string; value: unknown }): string => {
+            if (!e) return "-";
+            const v = valOf(e);
+            const when = entryAt(e) ? entryAt(e).slice(0, 16).replace("T", " ") : "-";
+            const ref = typeof v.id === "string" ? v.id : typeof v.inboxID === "string" ? v.inboxID : "";
+            return ref ? `${when} (${ref.slice(0, 18)}…)` : when;
+          };
+          const aliasLines = Object.keys(aliases)
+            .sort((a, b) => a.localeCompare(b))
+            .map((alias) => {
+              const id = aliases[alias]!;
+              const pend = [...pending.values()].filter((p) => p.to === alias).length;
+              const lastSent = lastOf(sentAll, (v) => v.from === alias);
+              const lastDelivered = lastOf(dedupeDeliveries(deliveredAll), (v) => v.to === alias);
+              const lastRead = lastOf(readAll, (v) => v.by === id);
+              return (
+                `  ${withTitle(alias, titles)}: pendientes ${pend}` +
+                ` · último envío ${fmtWhen(lastSent)}` +
+                ` · última entrega ${fmtWhen(lastDelivered)}` +
+                ` · último leído ${fmtWhen(lastRead)}`
+              );
+            });
           const lines = [
             `agentbus ${PLUGIN_VERSION} — ACTIVO`,
             `bus activo: ${currentBus}`,
             `directorio: ${directory}`,
             `alias (${Object.keys(aliases).length}): ${Object.keys(aliases).map((a) => withTitle(a, titles)).join(", ") || "-"}`,
+            ...(aliasLines.length > 0 ? ["", "Por alias:", ...aliasLines] : []),
             `delivery por defecto: ${options.defaultDelivery}`,
             `enviados: ${await readCounter("stats/sent")}`,
-            `entregados (evento): ${await readCounter("stats/delivered")}`,
+            `entregados (evento): ${await readCounter("stats/delivered")} · del bus (registro): ${delivered.bus} · sin metadatos: ${delivered.sinMetadatos}`,
             `lecturas ${NS}_read: ${await readCounter("stats/read")}`,
             `pendientes de entrega: ${pending.size}`,
             `errores de auditoría: ${auditErrors.count}` +
@@ -1777,6 +2266,35 @@ export default Plugin.define({
             sessionID: typeof args.sessionID === "string" && args.sessionID ? args.sessionID : undefined,
           }),
         };
+      },
+      message: async (input, context) => {
+        const args = input as { sessionID?: unknown; id?: unknown };
+        if (!isValidSessionID(args.sessionID)) {
+          return context.error(
+            "invalid_session",
+            `sessionID no válido (${String(args.sessionID)}): debe ser un id real de sesión (ses_…).`,
+            { code: "invalid_session" },
+          );
+        }
+        if (typeof args.id !== "string" || !args.id) {
+          return context.error("invalid_id", "Falta el ID del mensaje a recuperar.", {
+            code: "invalid_id",
+          });
+        }
+        const messages = (await ctx.session.context({
+          sessionID: args.sessionID as never,
+        })) as any[];
+        for (const message of messages ?? []) {
+          for (const text of messageTexts(message)) {
+            const parsed = parseEnvelope(text);
+            if (parsed && parsed.id === args.id) return { text };
+          }
+        }
+        return context.error(
+          "not_found",
+          `Mensaje no encontrado en la transcripción de la sesión: ${args.id}`,
+          { code: "not_found" },
+        );
       },
       report: async (input) => {
         const format = (input as { format?: string })?.format === "json" ? "json" : "md";

@@ -112,6 +112,11 @@ export interface EnvelopeInput {
   id?: string;
   replyTo?: string;
   supersedes?: string;
+  threadId?: string;
+  unitId?: string;
+  seq?: number;
+  /** `<ISO-8601>@<short-sha|ref>`: estado del repo contra el que se escribió el mensaje. */
+  asOf?: string;
   now?: Date;
 }
 
@@ -127,6 +132,10 @@ export interface ParsedEnvelope {
   at: string;
   id: string;
   type: MessageType;
+  threadId?: string;
+  unitId?: string;
+  seq?: number;
+  asOf?: string;
   replyTo?: string;
   supersedes?: string;
   subject: string;
@@ -164,6 +173,14 @@ export function envelope(input: EnvelopeInput): Envelope {
   assertToken(id, "id");
   if (input.replyTo !== undefined) assertToken(input.replyTo, "replyTo");
   if (input.supersedes !== undefined) assertToken(input.supersedes, "supersedes");
+  if (input.threadId !== undefined) assertToken(input.threadId, "threadId");
+  if (input.unitId !== undefined) assertToken(input.unitId, "unitId");
+  if (input.seq !== undefined && (!Number.isInteger(input.seq) || input.seq < 1 || input.seq > 1_000_000_000)) {
+    throw new TypeError(`envelope: seq inválido: ${JSON.stringify(input.seq)}`);
+  }
+  if (input.asOf !== undefined && !AS_OF_RE.test(input.asOf)) {
+    throw new TypeError(`envelope: asOf inválido: ${JSON.stringify(input.asOf)}`);
+  }
   const parts = [
     `FROM @${input.from}`,
     `TO @${input.to}`,
@@ -171,6 +188,10 @@ export function envelope(input: EnvelopeInput): Envelope {
     `ID ${id}`,
     `TYPE ${input.type}`,
   ];
+  if (input.threadId) parts.push(`THREAD ${input.threadId}`);
+  if (input.unitId) parts.push(`UNIT ${input.unitId}`);
+  if (input.seq !== undefined) parts.push(`SEQ ${input.seq}`);
+  if (input.asOf) parts.push(`AS-OF ${input.asOf}`);
   if (input.replyTo) parts.push(`REPLY-TO ${input.replyTo}`);
   if (input.supersedes) parts.push(`SUPERSEDES ${input.supersedes}`);
   const header = `[${parts.join(" | ")}]`;
@@ -185,8 +206,10 @@ export function envelope(input: EnvelopeInput): Envelope {
   return { id, header, text };
 }
 
+const AS_OF_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})@[A-Za-z0-9._-]+$/;
+
 const HEADER_RE =
-  /^\[FROM @([^\s|[\]]+) \| TO @([^\s|[\]]+) \| (\S+) \| ID ([^\s|[\]]+) \| TYPE ([^\s|[\]]+)(?: \| REPLY-TO ([^\s|[\]]+))?(?: \| SUPERSEDES ([^\s|[\]]+))?\]$/;
+  /^\[FROM @([^\s|[\]]+) \| TO @([^\s|[\]]+) \| (\S+) \| ID ([^\s|[\]]+) \| TYPE ([^\s|[\]]+)(?: \| THREAD ([^\s|[\]]+))?(?: \| UNIT ([^\s|[\]]+))?(?: \| SEQ ([^\s|[\]]+))?(?: \| AS-OF ([^\s|[\]]+))?(?: \| REPLY-TO ([^\s|[\]]+))?(?: \| SUPERSEDES ([^\s|[\]]+))?\]$/;
 
 /**
  * Parsea y valida por completo un sobre del bus: cabecera bien formada,
@@ -200,7 +223,8 @@ export function parseEnvelope(text: unknown): ParsedEnvelope | undefined {
   if (lines.length < 5) return undefined;
   const match = HEADER_RE.exec(lines[0] ?? "");
   if (!match) return undefined;
-  const [, from, to, at, id, type, replyTo, supersedes] = match as unknown as string[];
+  const [, from, to, at, id, type, threadId, unitId, seqRaw, asOf, replyTo, supersedes] =
+    match as unknown as string[];
   if (!isValidHeaderName(from) || !isValidHeaderName(to)) return undefined;
   if (!isMessageType(type)) return undefined;
   const when = new Date(at);
@@ -208,6 +232,15 @@ export function parseEnvelope(text: unknown): ParsedEnvelope | undefined {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) return undefined;
   if (replyTo !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(replyTo)) return undefined;
   if (supersedes !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(supersedes)) return undefined;
+  if (threadId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(threadId)) return undefined;
+  if (unitId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(unitId)) return undefined;
+  let seq: number | undefined;
+  if (seqRaw !== undefined) {
+    if (!/^\d+$/.test(seqRaw)) return undefined;
+    seq = Number(seqRaw);
+    if (!Number.isInteger(seq) || seq < 1 || seq > 1_000_000_000) return undefined;
+  }
+  if (asOf !== undefined && !AS_OF_RE.test(asOf)) return undefined;
   const subject = lines[1] ?? "";
   if (!subject.trim() || CONTROL.test(subject)) return undefined;
   if (lines[2] !== "") return undefined;
@@ -222,6 +255,10 @@ export function parseEnvelope(text: unknown): ParsedEnvelope | undefined {
     at,
     id,
     type,
+    ...(threadId ? { threadId } : {}),
+    ...(unitId ? { unitId } : {}),
+    ...(seq !== undefined ? { seq } : {}),
+    ...(asOf ? { asOf } : {}),
     ...(replyTo ? { replyTo } : {}),
     ...(supersedes ? { supersedes } : {}),
     subject,

@@ -25,6 +25,36 @@ const valid = () =>
     now: new Date("2026-11-24T10:00:00Z"),
   });
 
+test("sobre con THREAD/UNIT/SEQ/AS-OF hace round-trip y se valida", () => {
+  const msg = envelope({
+    from: "lead",
+    to: "beam",
+    type: "REPORT",
+    subject: "estado",
+    body: "cuerpo",
+    threadId: "hilo-1",
+    unitId: "unidad-7",
+    seq: 3,
+    asOf: "2026-12-09T02:00:00.000Z@abc1234",
+    supersedes: "MSG-1-1",
+  });
+  const parsed = parseEnvelope(msg.text);
+  assert.ok(parsed);
+  assert.equal(parsed.threadId, "hilo-1");
+  assert.equal(parsed.unitId, "unidad-7");
+  assert.equal(parsed.seq, 3);
+  assert.equal(parsed.asOf, "2026-12-09T02:00:00.000Z@abc1234");
+  assert.match(msg.header, /THREAD hilo-1 \| UNIT unidad-7 \| SEQ 3 \| AS-OF 2026-12-09T02:00:00\.000Z@abc1234 \| SUPERSEDES MSG-1-1/);
+
+  const base = { from: "lead", to: "beam", type: "INFO" as const, subject: "s", body: "b" };
+  assert.throws(() => envelope({ ...base, threadId: "con espacio" }));
+  assert.throws(() => envelope({ ...base, unitId: "" }));
+  assert.throws(() => envelope({ ...base, seq: 0 }));
+  assert.throws(() => envelope({ ...base, seq: 1.5 }));
+  assert.throws(() => envelope({ ...base, asOf: "sin-arroba" }));
+  assert.throws(() => envelope({ ...base, asOf: "2026-12-09@abc1234" }));
+});
+
 test("makeId lleva sufijo de 8 hex del UUID (no Math.random)", () => {
   assert.match(makeId(), /^MSG-\d+-\d+-[0-9a-z]+-[0-9a-f]{8}$/);
 });

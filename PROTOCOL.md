@@ -24,7 +24,7 @@ Every message starts with a line naming the sender:
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. (`CORRECCION` without the accent is also accepted when parsing.) The envelope is validated strictly (single-line subject, no header injection in names or IDs, final signature matching `FROM`); with `requireEnvelope`, malformed envelopes are rejected rather than rewritten or re-attributed.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. Optional header fields: `THREAD <token>`, `UNIT <token>`, `SEQ <n>`, `AS-OF <iso>@<sha>`. (`CORRECCION` without the accent is also accepted when parsing.) The envelope is validated strictly (single-line subject, no header injection in names or IDs, final signature matching `FROM`); with `requireEnvelope`, malformed envelopes are rejected rather than rewritten or re-attributed.
 
 ## 3. Delivery
 
@@ -32,7 +32,7 @@ Every message starts with a line naming the sender:
   finishes its current work.
 - `steer`: interrupts current work. Only for `CORRECCIÓN` and `ALERT`.
 
-The `bus_send` tool accepts `steer: true` to choose priority, and rejects it for other types instead of silently downgrading; `defaultDelivery: "steer"` likewise never forces priority delivery for non-priority types. The sender is always the calling session — there is no `from` argument.
+The `bus_send` tool accepts `steer: true` to choose priority, and rejects it for other types instead of silently downgrading; `defaultDelivery: "steer"` likewise never forces priority delivery for non-priority types. The sender is always the calling session — there is no `from` argument. Status updates for the same thread should be coalesced with `supersedes: "auto"` instead of queueing duplicates; pending messages expire after `pendingTtlDays` (default 7, 0 disables) and can be peeked, drained or cancelled without delivery. With `quiet: true` a message is admitted without waking the target session (delivered on its next natural turn); `supersedes: "auto"` without an explicit `threadId` derives one from sender+recipient+subject. `bus_read` marks messages whose `AS-OF` HEAD no longer matches the current repo HEAD as historical.
 
 ## 4. Rules
 
@@ -60,4 +60,4 @@ Each agent keeps its own queue (for example `docs/LEAD_QUEUE.md`) with
 
 ## 6. History and audit
 
-The plugin pre-registers each message's metadata and pending record before admission, stores `session.inbox.delivered` events keyed by inbox ID (idempotent: redelivery never double-counts), and persists pending entries that are recovered on restart; failures are logged and stored under `audit-errors/` instead of being swallowed. `bus_audit` shows those deliveries. The server inbox itself is drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo. By default the audit history is kept in full; the `auditRetention` option (0 = unlimited) prunes the oldest deliveries (and terminal sent/meta, cancelled and audit-errors records) beyond the configured count. Audit and status views resolve aliases to session titles when known; `bus_audit` accepts `alias`/`type`/`sessionID` filters and `includeCancelled`, and `bus_errors` lists recorded audit failures.
+The plugin pre-registers each message's metadata and pending record before admission, stores `session.inbox.delivered` events keyed by inbox ID (idempotent: redelivery never double-counts), and persists pending entries that are recovered on restart; failures are logged and stored under `audit-errors/` instead of being swallowed. `bus_audit` shows those deliveries. The server inbox itself is drained with the `/api/session/{id}/inbox` API once the messages are recorded in the repo. By default the audit history is kept in full; the `auditRetention` option (0 = unlimited) prunes the oldest deliveries (and terminal sent/meta, cancelled and audit-errors records) beyond the configured count. Audit and status views resolve aliases to session titles when known; `bus_audit` accepts `alias`/`type`/`sessionID` filters and `includeCancelled`, and `bus_errors` lists recorded audit failures. Reports list bus deliveries only and count non-bus (metadataMissing) deliveries separately; the TUI dialog shows a compact plain-text summary (xlarge) and the full Markdown report is written to `.opencode/agentbus-report.md`. The report list is interactive: selecting a delivery shows its full message.

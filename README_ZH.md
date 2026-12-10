@@ -70,6 +70,9 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 | `bus_send` | 发送带信封的消息（发送者=调用会话；`steer: true` 仅限 `CORRECCIÓN`/`ALERT`，其他类型会被拒绝） |
 | `bus_read` | 读取会话中已投递的总线消息全文（别名必须存在；`limit` 1–100，默认 8） |
 | `bus_inbox` | 列出插件持久化待处理登记中尚未投递的消息（按需，不轮询） |
+| `bus_peek` | 查看待处理（尚未投递）消息的正文 |
+| `bus_drain` | 撤回待处理消息而不投递 |
+| `bus_cancel` | 按 ID 或线程撤回一条待处理消息 |
 | `bus_directory` | 列出项目中的别名和会话 |
 | `bus_alias` | 注册别名 → session ID（持久化） |
 | `bus_disconnect` | 从当前总线（或指定的 `bus`）断开某个别名；别名不存在时失败 |
@@ -91,7 +94,7 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 TUI 部分（`./tui`）提供两个对话框式 slash 命令：它们打开模态框，从不向对话写入数据，也不消耗推理。
 
 - **`/bus-setup`** — 根会话的编号列表；用户选择会话、别名和角色（`lead`、`dev` 或 `reviewer`）。同一对话框还能查看当前别名、查看完整报告以及断开别名。子 agent 被排除，已连接的会话有标记，顺序稳定。
-- **`/bus-report`** — 完整状态：当前总线、别名/角色、计数器和最近的投递记录。`audit` 只是此报告中「仅投递记录」的子集。
+- **`/bus-report`** — 完整状态：当前总线、别名/角色、计数器和最近的投递记录（对话框中显示带日期的简洁纯文本摘要；点选一条投递可查看完整消息；完整报告写入 `.opencode/agentbus-report.md`）。`audit` 只是此报告中「仅投递记录」的子集。
 
 `/bus-connect <bus> <alias> <role>` 把当前会话连接到具名共享总线。
 
@@ -125,7 +128,7 @@ opencode api post '/api/rpc/agentbus/report?location[directory]=/ruta/del/proyec
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. 可选的头部字段：`THREAD <token>`、`UNIT <token>`、`SEQ <n>`、`AS-OF <iso>@<sha>`。
 
 ## 黄金法则
 

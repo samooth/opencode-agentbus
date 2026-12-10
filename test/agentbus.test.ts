@@ -40,6 +40,7 @@ function makeShared() {
     eventQueue: [] as any[],
     eventWaiters: [] as Array<() => void>,
     promptIdOverride: undefined as string | undefined,
+    inboxCancels: [] as any[],
     pushEvent(ev: any) {
       this.eventQueue.push(ev);
       this.eventWaiters.splice(0).forEach((w) => w());
@@ -143,6 +144,15 @@ async function start(shared: Shared, options: Record<string, unknown> = {}, dire
       },
       async context(input: { sessionID: string }) {
         return clone(shared.messages[input.sessionID] ?? []);
+      },
+      inbox: {
+        async cancel(input: any) {
+          shared.inboxCancels.push(input);
+          return {};
+        },
+        async list() {
+          return { data: [] };
+        },
       },
     },
     rpc: {
@@ -843,6 +853,309 @@ test("bus_audit includeCancelled muestra cancelados; bus_errors lista errores re
   const res = await errorsTool({ limit: 10 }, { sessionID: SES_LEAD });
   assert.match(res.content, /Errores de auditoría \(2\)/);
   assert.ok(res.content.indexOf("error nuevo") < res.content.indexOf("error viejo"), res.content);
+  await inst.cleanup();
+});
+
+test("report: la auditoría del informe es solo del bus y cuenta las sin metadatos aparte", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const inst = await start(shared, {}, "/work/proj");
+  const prefix = projectKeyFor("/work/proj");
+  shared.store.set(`${prefix}/delivered/msg_busok`, {
+    at: "2026-01-02T00:00:00.000Z", sessionID: SES_BEAM, inboxID: "msg_busok",
+    id: "MSG-bus-ok", from: "lead", to: "beam", type: "INFO", subject: "ENTREGA-DEL-BUS",
+  });
+  shared.store.set(`${prefix}/delivered/msg_ruido`, {
+    at: "2026-01-03T00:00:00.000Z", sessionID: SES_BEAM, inboxID: "msg_ruido",
+    id: "", from: "", to: "", type: "", subject: "RUIDO-FUERA-DEL-BUS", metadataMissing: true,
+  });
+  const md = await inst.handlers.report({ format: "md" }, {});
+  assert.match(md.text, /ENTREGA-DEL-BUS/);
+  assert.ok(!md.text.includes("RUIDO-FUERA-DEL-BUS"), md.text);
+  assert.match(md.text, /sin metadatos \(fuera del bus\): 1/);
+  const json = JSON.parse((await inst.handlers.report({ format: "json" }, {})).text);
+  assert.equal(json.counters.sinMetadatos, 1);
+  assert.equal(json.audit.length, 1);
+  assert.equal(json.audit[0].subject, "ENTREGA-DEL-BUS");
+  await inst.cleanup();
+});
+
+test("formatReportForDialog: texto plano compacto sin Markdown, solo bus, máx. 5", async () => {
+  const { formatReportForDialog } = await import("../src/tui.ts");
+  const entry = (i: number, id: string) => ({
+    at: "2026-01-01T00:00:00.000Z",
+    from: "lead",
+    to: "beam",
+    fromTitle: "Lead session",
+    toTitle: "Beam session",
+    type: "INFO",
+    subject: `asunto-${i}`,
+    id,
+    inboxID: `msg_${i}`,
+    sessionID: SES_BEAM,
+  });
+  const text = formatReportForDialog({
+    project: "/work/proj",
+    currentBus: "pruebas",
+    schemaVersion: "0.3.0",
+    aliases: [{ alias: "lead", sessionID: SES_LEAD, role: "lead", title: "Lead session" }],
+    counters: { sent: 7, delivered: 353, reads: 0, pending: 0, auditErrors: 4, sinMetadatos: 300 },
+    audit: [
+      ...Array.from({ length: 7 }, (_, i) => entry(i, `MSG-${i}`)),
+      entry(99, ""),
+    ],
+  });
+  assert.ok(!text.includes("#"), text);
+  assert.ok(!text.includes("**"), text);
+  assert.ok(!text.includes("`"), text);
+  assert.match(text, /Bus: pruebas/);
+  assert.match(text, /lead \(lead\) · Lead session → ses_lead0+…/);
+  assert.match(text, /sin metadatos \(fuera del bus\): 300/);
+  assert.equal((text.match(/^- .*asunto-/gm) ?? []).length, 5);
+  assert.match(text, /2026-01-01 00:00 · INFO · asunto-0/);
+  assert.match(text, /lead \(Lead session\) → beam \(Beam session\) · MSG-0/);
+  assert.match(text, /Generado: \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/);
+});
+
+test("RPC message recupera el texto completo de una entrega de la transcripción", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  const ctx = { error: (type: string, message: string, data: unknown) => ({ type, message, data }) };
+  const full = envelope({
+    from: "lead", to: "beam", type: "QUESTION", subject: "busca este", body: "cuerpo completo",
+    id: "MSG-findme",
+  }).text;
+  const fullFlat = envelope({
+    from: "lead", to: "beam", type: "INFO", subject: "plano", body: "texto directo",
+    id: "MSG-flat1",
+  }).text;
+  shared.messages[SES_BEAM] = [
+    { parts: [{ type: "text", text: "mensaje normal sin sobre" }] },
+    { parts: [{ type: "text", text: full }] },
+    // Forma real del SDK: mensajes de usuario con text directo, sin parts.
+    { type: "user", text: fullFlat },
+  ];
+  const found = await inst.handlers.message({ sessionID: SES_BEAM, id: "MSG-findme" }, ctx);
+  assert.equal(found.text, full);
+  const foundFlat = await inst.handlers.message({ sessionID: SES_BEAM, id: "MSG-flat1" }, ctx);
+  assert.equal(foundFlat.text, fullFlat);
+
+  const missing = await inst.handlers.message({ sessionID: SES_BEAM, id: "MSG-nope" }, ctx);
+  assert.equal(missing.type, "not_found");
+
+  const invalid = await inst.handlers.message({ sessionID: "nope", id: "MSG-findme" }, ctx);
+  assert.equal(invalid.type, "invalid_session");
+  await inst.cleanup();
+});
+
+test("buildReportOptions: resumen primero y entregas del bus con fecha y títulos", async () => {
+  const { buildReportOptions } = await import("../src/tui.ts");
+  const options = buildReportOptions({
+    currentBus: "pruebas",
+    counters: { sent: 7, delivered: 355, reads: 0, pending: 0, auditErrors: 4, sinMetadatos: 348 },
+    audit: [
+      {
+        at: "2026-12-09T02:31:34.000Z", from: "ses_x", to: "tester1", fromTitle: "lead dev",
+        type: "QUESTION", subject: "E2E revalidación", id: "MSG-1", sessionID: SES_BEAM,
+      },
+      {
+        at: "2026-12-09T02:32:00.000Z", from: "", to: "", type: "", subject: "", id: "",
+        sessionID: SES_BEAM,
+      },
+    ],
+  });
+  assert.equal(options[0].value, "__summary__");
+  assert.equal(options.length, 2);
+  assert.match(options[1].description ?? "", /2026-12-09 02:31 · QUESTION · ses_x \(lead dev\) → tester1/);
+  assert.equal(options[1].value, "MSG-1");
+});
+
+test("supersedes auto coalesce el hilo: solo queda el último pendiente y el anterior se marca supersedido", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  const first = await send(
+    { to: "beam", type: "REPORT", subject: "estado v1", body: "v1", threadId: "hilo1", unitId: "u1" },
+    { sessionID: SES_LEAD },
+  );
+  const second = await send(
+    { to: "beam", type: "REPORT", subject: "estado v2", body: "v2", threadId: "hilo1", unitId: "u1", supersedes: "auto" },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(second.metadata?.error, undefined, JSON.stringify(second));
+  assert.deepEqual(second.metadata.superseded, [first.metadata.id]);
+  assert.equal(second.metadata.seq, 2, "seq automático por unidad");
+  assert.match(shared.promptCalls[1].text, new RegExp(`SUPERSEDES ${first.metadata.id}`));
+
+  const peek = inst.tools.get("peek")!.execute;
+  const peekRes = await peek({ threadId: "hilo1" }, { sessionID: SES_LEAD });
+  assert.ok(peekRes.content.includes("v2"), peekRes.content);
+  assert.ok(!peekRes.content.includes("estado v1"), peekRes.content);
+
+  const sent = [...shared.store.entries()].find(([k]) => k.endsWith(`sent/${first.metadata.id}`))?.[1] as any;
+  assert.equal(sent.supersededBy, second.metadata.id);
+  assert.ok(shared.inboxCancels.some((c) => c.inboxID === first.metadata.inboxID), JSON.stringify(shared.inboxCancels));
+
+  // Sin threadId explícito, "auto" deriva el hilo del par+asunto y también coalesce.
+  const d1 = await send(
+    { to: "beam", type: "INFO", subject: "deriva", body: "d1" },
+    { sessionID: SES_LEAD },
+  );
+  const d2 = await send(
+    { to: "beam", type: "INFO", subject: "deriva", body: "d2", supersedes: "auto" },
+    { sessionID: SES_LEAD },
+  );
+  assert.deepEqual(d2.metadata.superseded, [d1.metadata.id]);
+  assert.match(shared.promptCalls[shared.promptCalls.length - 1].text, /THREAD auto-[0-9a-f]{12}/);
+  await inst.cleanup();
+});
+
+test("bus_peek ve cuerpos pendientes; bus_cancel y bus_drain los retiran sin entregar", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "secreto", body: "cuerpo-secreto", threadId: "t9" }, { sessionID: SES_LEAD });
+  await send({ to: "beam", type: "INFO", subject: "otro", body: "cuerpo-2" }, { sessionID: SES_LEAD });
+
+  const peek = inst.tools.get("peek")!.execute;
+  const peekRes = await peek({}, { sessionID: SES_LEAD });
+  assert.match(peekRes.content, /cuerpo-secreto/);
+  assert.match(peekRes.content, /hilo t9/);
+
+  const cancel = inst.tools.get("cancel")!.execute;
+  const cancelled = await cancel({ threadId: "t9" }, { sessionID: SES_LEAD });
+  assert.match(cancelled.content, /Cancelado/);
+  const again = await cancel({ threadId: "t9" }, { sessionID: SES_LEAD });
+  assert.equal(again.metadata?.error, "not_found");
+
+  const drain = inst.tools.get("drain")!.execute;
+  const drained = await drain({ to: "beam" }, { sessionID: SES_LEAD });
+  assert.match(drained.content, /Drenados \(1\)/);
+  const empty = await peek({}, { sessionID: SES_LEAD });
+  assert.match(empty.content, /sin mensajes pendientes/);
+  await inst.cleanup();
+});
+
+test("TTL: un pendiente más viejo que pendingTtlDays (7 por defecto) expira al cargar", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const prefix = projectKeyFor("/work/proj");
+  const oldAt = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  shared.store.set(`${prefix}/pending/msg_old`, {
+    id: "MSG-old", from: "lead", to: "beam", type: "INFO", subject: "viejo",
+    inboxID: "msg_old", at: oldAt, sessionID: SES_BEAM, body: "x",
+  });
+  shared.store.set(`${prefix}/sent/MSG-old`, {
+    id: "MSG-old", from: "lead", to: "beam", type: "INFO", subject: "viejo",
+    inboxID: "msg_old", at: oldAt, sessionID: SES_BEAM,
+  });
+  const inst = await start(shared);
+  const inbox = inst.tools.get("inbox")!.execute;
+  const res = await inbox({}, { sessionID: SES_LEAD });
+  assert.match(res.content, /sin mensajes pendientes/);
+  const sent = shared.store.get(`${prefix}/sent/MSG-old`) as any;
+  assert.equal(sent.expired, true);
+  await inst.cleanup();
+});
+
+test("bus_read deduplica por unitId (gana mayor seq) y deja recibo de lectura", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const v1 = envelope({ from: "lead", to: "beam", type: "REPORT", subject: "u", body: "cuerpo viejo", unitId: "u1", seq: 1 }).text;
+  const v2 = envelope({ from: "lead", to: "beam", type: "REPORT", subject: "u", body: "cuerpo nuevo", unitId: "u1", seq: 2 }).text;
+  shared.messages[SES_BEAM] = [
+    { type: "user", text: v1 },
+    { type: "user", text: v2 },
+  ];
+  const read = inst.tools.get("read")!.execute;
+  const res = await read({ who: "beam", limit: 8 }, { sessionID: SES_LEAD });
+  assert.ok(res.content.includes("cuerpo nuevo"), res.content);
+  assert.ok(!res.content.includes("cuerpo viejo"), res.content);
+  const v2id = v2.match(/\| ID (\S+) \|/)?.[1];
+  const receipt = [...shared.store.entries()].find(([k]) => k.includes(`/read/${v2id}`))?.[1] as any;
+  assert.equal(receipt.by, SES_LEAD);
+  await inst.cleanup();
+});
+
+test("bus_status incluye sección por alias con pendientes/último envío/entrega/leído", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "s", body: "b" }, { sessionID: SES_LEAD });
+  const inboxID = shared.promptCalls[0].id;
+  shared.pushEvent({ type: "session.inbox.delivered", data: { sessionID: SES_BEAM, inboxID } });
+  await waitFor(() => [...shared.store.keys()].some((k) => k.includes(`delivered/${inboxID}`)));
+  // beam también envía (para último envío del alias beam en status).
+  await send({ to: "lead", type: "REPORT", subject: "respuesta", body: "b" }, { sessionID: SES_BEAM });
+  const read = inst.tools.get("read")!.execute;
+  shared.messages[SES_BEAM] = [
+    { type: "user", text: envelope({ from: "lead", to: "beam", type: "INFO", subject: "s", body: "b", id: shared.promptCalls[0].text.match(/ID (\S+) /)?.[1] }).text },
+  ];
+  await read({ who: "beam" }, { sessionID: SES_BEAM });
+
+  const status = inst.tools.get("status")!.execute;
+  const res = await status({}, { sessionID: SES_LEAD });
+  assert.match(res.content, /Por alias:/);
+  assert.match(res.content, /beam \(Beam session\): pendientes 0 · último envío 20\d\d-\d\d-\d\d \d\d:\d\d/);
+  assert.match(res.content, /último leído 20\d\d-\d\d-\d\d \d\d:\d\d/);
+  await inst.cleanup();
+});
+
+test("reconciliación entre instancias: inbox refleja el drain hecho por la otra instancia", async () => {
+  const shared = makeShared();
+  const a = await start(shared);
+  await registerBasic(a);
+  const sendA = a.tools.get("send")!.execute;
+  await sendA({ to: "beam", type: "INFO", subject: "s", body: "b" }, { sessionID: SES_LEAD });
+
+  const b = await start(shared);
+  const drainB = b.tools.get("drain")!.execute;
+  const drained = await drainB({}, { sessionID: SES_LEAD });
+  assert.match(drained.content, /Drenados \(1\)/);
+
+  const inboxA = a.tools.get("inbox")!.execute;
+  const res = await inboxA({}, { sessionID: SES_LEAD });
+  assert.match(res.content, /sin mensajes pendientes/);
+  await a.cleanup();
+  await b.cleanup();
+});
+
+test("quiet: true admite con resume:false (sin despertar); por defecto resume:true", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "normal", body: "b" }, { sessionID: SES_LEAD });
+  assert.equal(shared.promptCalls[0].resume, true);
+  await send(
+    { to: "beam", type: "INFO", subject: "silencioso", body: "b", quiet: true },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(shared.promptCalls[1].resume, false);
+  const bad = await send(
+    { to: "beam", type: "INFO", subject: "s", body: "b", quiet: "si" },
+    { sessionID: SES_LEAD },
+  );
+  assert.equal(bad.metadata?.error, "invalid_message");
+  await inst.cleanup();
+});
+
+test("bus_read marca histórico si el AS-OF no coincide con el HEAD actual", async () => {
+  const shared = makeShared();
+  const inst = await start(shared, {}, process.cwd());
+  await registerBasic(inst);
+  const old = envelope({
+    from: "lead", to: "beam", type: "REPORT", subject: "viejo", body: "cuerpo viejo",
+    asOf: "2026-01-01T00:00:00.000Z@deadbee",
+  }).text;
+  shared.messages[SES_BEAM] = [{ type: "user", text: old }];
+  const read = inst.tools.get("read")!.execute;
+  const res = await read({ who: "beam" }, { sessionID: SES_LEAD });
+  assert.match(res.content, /\[asOf deadbee ≠ HEAD [0-9a-f]{7}: histórico/);
   await inst.cleanup();
 });
 

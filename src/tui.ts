@@ -2,6 +2,8 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { AgentBus } from "./rpc.js";
 import { isValidAliasName, isValidBusName } from "./protocol.js";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
 type AnyFn = (...args: any[]) => any;
 type BusClient = AnyFn & Record<string, any>;
@@ -26,6 +28,23 @@ const describe = (error: unknown): string => {
   }
 };
 
+/**
+ * Muestra un alert en tamaño xlarge. `dialog.alert` no admite size, pero
+ * `dialog.set` ajusta la presentación del diálogo activo (medium|large|xlarge).
+ */
+const withWideDialog = async <T>(context: any, shown: Promise<T>): Promise<T> => {
+  try {
+    context.ui.dialog.set({ size: "xlarge" });
+  } catch {
+    // Sin soporte de set(): se queda el tamaño por defecto del host.
+  }
+  return shown;
+};
+
+const alertWide = async (context: any, title: string, message: string): Promise<void> => {
+  await withWideDialog(context, context.ui.dialog.alert({ title, message }));
+};
+
 /** El RPC está registrado por ubicación: sin `location` cae en el directorio por
  * defecto del servidor y responde `rpc.unavailable`. */
 const busFor = (context: any): BusClient => {
@@ -37,8 +56,163 @@ const busFor = (context: any): BusClient => {
     use: (input: unknown) => raw.use(input as never, options),
     disconnect: (input: unknown) => raw.disconnect(input as never, options),
     audit: (input: unknown) => raw.audit(input as never, options),
+    message: (input: unknown) => raw.message(input as never, options),
     report: (input: unknown) => raw.report(input as never, options),
   } as unknown as BusClient;
+};
+
+interface ReportData {
+  project?: string;
+  currentBus?: string;
+  schemaVersion?: string;
+  aliases?: Array<{ alias: string; sessionID: string; role: string; title?: string }>;
+  counters?: {
+    sent?: number;
+    delivered?: number;
+    reads?: number;
+    pending?: number;
+    auditErrors?: number;
+    sinMetadatos?: number;
+  };
+  audit?: Array<{
+    at: string;
+    from: string;
+    to: string;
+    fromTitle?: string;
+    toTitle?: string;
+    type: string;
+    subject: string;
+    id: string;
+    sessionID: string;
+    metadataMissing?: boolean;
+  }>;
+}
+
+/**
+ * Informe compacto en texto plano para el diálogo (el alert no renderiza Markdown
+ * y la ventana es estrecha): líneas cortas, solo entregas del bus, máx. 5.
+ */
+export function formatReportForDialog(data: ReportData): string {
+  const counters = data.counters ?? {};
+  const lines: string[] = [
+    `Bus: ${data.currentBus ?? "?"} · esquema ${data.schemaVersion ?? "?"}`,
+    `Proyecto: ${data.project ?? "?"}`,
+    "",
+    "ALIAS Y ROLES",
+  ];
+  for (const a of data.aliases ?? []) {
+    const title = a.title && a.title !== a.alias ? ` · ${a.title}` : "";
+    lines.push(`${a.alias} (${a.role})${title} → ${a.sessionID.slice(0, 14)}…`);
+  }
+  if ((data.aliases ?? []).length === 0) lines.push("(sin alias)");
+  lines.push(
+    "",
+    "CONTADORES",
+    `enviados ${counters.sent ?? 0} · entregados ${counters.delivered ?? 0} · lecturas ${counters.reads ?? 0} · pendientes ${counters.pending ?? 0}`,
+    `errores de auditoría: ${counters.auditErrors ?? 0} · sin metadatos (fuera del bus): ${counters.sinMetadatos ?? 0}`,
+  );
+  const busEntries = (data.audit ?? []).filter((e) => e.id);
+  lines.push("", `ÚLTIMAS ENTREGAS DEL BUS (${busEntries.length})`);
+  if (busEntries.length === 0) lines.push("(ninguna)");
+  for (const e of busEntries.slice(0, 5)) {
+    const fromLabel = e.from ? (e.fromTitle ? `${e.from} (${e.fromTitle})` : e.from) : "?";
+    const toLabel = e.to ? (e.toTitle ? `${e.to} (${e.toTitle})` : e.to) : "?";
+    const when = e.at && e.at.length >= 16 ? `${e.at.slice(0, 10)} ${e.at.slice(11, 16)}` : (e.at || "?");
+    const subject = (e.subject || "(sin asunto)").slice(0, 70);
+    lines.push(`- ${when} · ${e.type || "INFO"} · ${subject}`);
+    lines.push(`  ${fromLabel} → ${toLabel} · ${e.id.slice(0, 24)}`);
+  }
+  const generated = new Date().toISOString().slice(0, 16).replace("T", " ");
+  lines.push("", `Generado: ${generated} UTC`);
+  return lines.join("\n");
+}
+
+const fetchReportData = async (bus: BusClient): Promise<ReportData> => {
+  const report = await bus.report({ format: "json" });
+  return JSON.parse(report.text) as ReportData;
+};
+
+/** Escribe el Markdown completo en `<proyecto>/.opencode/agentbus-report.md`; devuelve la ruta si pudo. */
+const writeReportFile = async (bus: BusClient, data: ReportData): Promise<string | undefined> => {
+  if (!data.project) return undefined;
+  try {
+    const md = await bus.report({ format: "md" });
+    const file = path.join(data.project, ".opencode", "agentbus-report.md");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, md.text.endsWith("\n") ? md.text : `${md.text}\n`);
+    return file;
+  } catch {
+    return undefined;
+  }
+};
+
+export interface ReportOption {
+  title: string;
+  value: string;
+  description?: string;
+}
+
+/** Opciones de la lista interactiva del informe: resumen primero, luego entregas del bus (máx. 15). */
+export function buildReportOptions(data: ReportData): ReportOption[] {
+  const counters = data.counters ?? {};
+  const options: ReportOption[] = [
+    {
+      title: "Resumen del informe",
+      value: "__summary__",
+      description: `enviados ${counters.sent ?? 0} · entregados ${counters.delivered ?? 0} · pendientes ${counters.pending ?? 0} · errores ${counters.auditErrors ?? 0}`,
+    },
+  ];
+  for (const e of (data.audit ?? []).filter((x) => x.id).slice(0, 15)) {
+    const fromLabel = e.from ? (e.fromTitle ? `${e.from} (${e.fromTitle})` : e.from) : "?";
+    const toLabel = e.to ? (e.toTitle ? `${e.to} (${e.toTitle})` : e.to) : e.sessionID || "?";
+    const when = e.at && e.at.length >= 16 ? `${e.at.slice(0, 10)} ${e.at.slice(11, 16)}` : e.at || "?";
+    options.push({
+      title: (e.subject || e.type || "INFO").slice(0, 70),
+      value: e.id,
+      description: `${when} · ${e.type || "INFO"} · ${fromLabel} → ${toLabel}`,
+    });
+  }
+  return options;
+}
+
+/**
+ * Informe interactivo: lista de entregas del bus; al elegir una se muestra su
+ * texto completo (recuperado de la transcripción vía RPC `message`).
+ * La opción «Resumen» muestra el resumen compacto. Esc/cancelar cierra.
+ */
+const showInteractiveReport = async (context: any, bus: BusClient): Promise<void> => {
+  let data: ReportData;
+  try {
+    data = await fetchReportData(bus);
+  } catch (error) {
+    await alertWide(context, "Agent Bus · error", describe(error));
+    return;
+  }
+  const file = await writeReportFile(bus, data);
+  const entries = (data.audit ?? []).filter((e) => e.id);
+  for (;;) {
+    const choice: string | undefined = await withWideDialog(
+      context,
+      context.ui.dialog.select({
+        title: `Agent Bus · informe — bus ${data.currentBus ?? "?"}`,
+        options: buildReportOptions(data),
+      }),
+    );
+    if (!choice) break;
+    if (choice === "__summary__") {
+      const text = formatReportForDialog(data) + (file ? `\n\nInforme completo: ${file}` : "");
+      await alertWide(context, "Agent Bus · informe", text);
+      continue;
+    }
+    const entry = entries.find((e) => e.id === choice);
+    if (!entry) continue;
+    try {
+      const msg = await bus.message({ sessionID: entry.sessionID, id: entry.id });
+      await alertWide(context, entry.subject || "Mensaje del bus", msg.text);
+    } catch (error) {
+      await alertWide(context, "Agent Bus · error", describe(error));
+    }
+  }
 };
 
 async function configure(context: any, bus: BusClient): Promise<void> {
@@ -114,8 +288,7 @@ async function configure(context: any, bus: BusClient): Promise<void> {
       continue;
     }
     if (choice === "report") {
-      const report = await bus.report({ format: "md" });
-      await context.ui.dialog.alert({ title: "Agent Bus · informe", message: report.text });
+      await showInteractiveReport(context, bus);
       continue;
     }
     if (choice === "remove") {
@@ -311,8 +484,7 @@ export default Plugin.define({
           run: async () => {
             try {
               const bus = busFor(context);
-              const report = await bus.report({ format: "md" });
-              await context.ui.dialog.alert({ title: "Agent Bus · informe", message: report.text });
+              await showInteractiveReport(context, bus);
             } catch (error) {
               await context.ui.dialog.alert({
                 title: "Agent Bus · error",

@@ -4,6 +4,34 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Envelope optional fields `THREAD`, `UNIT`, `SEQ` and `AS-OF` (timestamp@HEAD)
+  for thread coalescing and idempotent status messages; `bus_send` accepts
+  `threadId`/`unitId`/`seq` (auto-assigned per unit) and `supersedes: "auto"`,
+  which withdraws undelivered same-thread predecessors locally.
+- `bus_peek`, `bus_drain` and `bus_cancel` tools to inspect bodies of pending
+  messages and withdraw them without delivery; pending TTL (`pendingTtlDays`,
+  default 7) expires stale pendings.
+- Read receipts per message and per-alias state in `bus_status` (pending,
+  last sent/delivered/read); `bus_read` deduplicates by unit keeping the
+  highest seq.
+- `quiet: true` on `bus_send` admits the message without waking the target
+  session (`resume: false`); `supersedes: "auto"` derives the thread from
+  sender+recipient+subject when `threadId` is omitted.
+- Pending state is reconciled from storage on every load, so inbox/peek/drain/
+  cancel agree across plugin instances (no phantom pendings).
+- `bus_read` flags messages whose `AS-OF` HEAD no longer matches the current
+  repo HEAD as historical.
+
+### Fixed
+
+- `bus_read` and message retrieval now read flat `text` user messages (the real
+  SDK shape) in addition to `parts[]`; previously delivered envelopes could be
+  missed entirely live.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed (breaking)

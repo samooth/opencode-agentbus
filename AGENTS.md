@@ -18,7 +18,7 @@ de los acuerdos: esa vive en el archivo de decisiones del proyecto consumidor (`
 
 1. `PROTOCOL.md` — contrato del sobre y reglas de interacción (traducciones: `_ES`, `_FR`, `_ZH`).
 2. `src/protocol.ts` — construcción y parseo del sobre; `envelope()`, `makeId()`, regla anti-polling.
-3. `src/rpc.ts` — contrato RPC (`overview`, `setAlias`, `disconnect`, `audit`, `report`).
+3. `src/rpc.ts` — contrato RPC (`overview`, `setAlias`, `use`, `disconnect`, `audit`, `message`, `report`).
 4. `src/index.ts` — parte servidor: herramientas `bus_*` y comando `/bus-connect`.
 5. `src/tui.ts` — parte TUI: comandos `/bus-setup` y `/bus-report` en diálogo.
 6. `README.md` + `package.json` — instalación, versión y metadatos públicos.
@@ -71,7 +71,7 @@ Comandos slash (solo estos tres):
 | `/bus-report` | diálogo con bus activo, alias/roles, contadores y entregas |
 
 Herramientas Code Mode (`bus_*`): `send`, `read`, `inbox`, `directory`, `alias`, `setup`,
-`disconnect`, `status`, `audit`, `connect`, `use`, `buses`, `create`, `errors`.
+`disconnect`, `status`, `audit`, `connect`, `use`, `buses`, `create`, `errors`, `peek`, `drain`, `cancel`.
 
 La auditoría registra `from`, `to`, `type`, `subject`, `id`, `inboxID` y timestamp de cada entrega.
 Un mensaje en cola puede aparecer tarde si la sesión destino está ocupada; eso es normal.
@@ -94,7 +94,7 @@ No editar documentación generada ni `node_modules`. `package-lock.json` se actu
 
 ```bash
 npm run typecheck     # debe dar 0
-npm test              # 45/45
+npm test              # 58/58
 npm audit             # 0 vulnerabilidades (overrides de glob/minimatch)
 npm pack --dry-run    # 15 archivos, v0.3.0
 ```

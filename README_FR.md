@@ -70,6 +70,9 @@ Si vous ne transmettez pas `aliases`, enregistrez-les à chaud avec `bus_alias`.
 | `bus_send` | Envoyer un message avec enveloppe (expéditeur = session appelante ; `steer: true` uniquement pour `CORRECCIÓN`/`ALERT`, rejeté sinon) |
 | `bus_read` | Lire le texte complet des messages du bus déjà livrés dans une session (l'alias doit exister ; `limit` 1–100, défaut 8) |
 | `bus_inbox` | Lister les messages du registre persistant des en attente du plugin, pas encore livrés (à la demande, sans polling) |
+| `bus_peek` | Voir les corps des messages en attente (pas encore livrés) |
+| `bus_drain` | Retirer les en attente sans les livrer |
+| `bus_cancel` | Retirer un en attente par ID ou par fil |
 | `bus_directory` | Lister les alias et les sessions du projet |
 | `bus_alias` | Enregistrer alias → session ID (persistant) |
 | `bus_disconnect` | Déconnecter un alias du bus actif (ou du bus indiqué dans `bus`) ; échoue si l'alias est absent |
@@ -99,7 +102,7 @@ n'écrivent jamais dans la conversation et ne consomment pas d'inférence.
   et un rôle (`lead`, `dev` ou `reviewer`). Le même dialogue permet de voir les alias actuels,
   afficher le rapport complet et déconnecter un alias. Les sous-agents sont exclus, les sessions déjà
   connectées sont marquées et l'ordre est stable.
-- **`/bus-report`** — état complet : bus actif, alias/rôles, compteurs et livraisons récentes.
+- **`/bus-report`** — état complet : bus actif, alias/rôles, compteurs et livraisons récentes (résumé compact en texte brut daté dans le dialogue ; sélectionnez une livraison pour lire son message complet ; rapport complet dans `.opencode/agentbus-report.md`).
   `audit` en est le sous-ensemble « livraisons seulement ».
 
 `/bus-connect <bus> <alias> <rôle>` connecte la session appelante à un bus nommé partagé.
@@ -135,7 +138,7 @@ Les outils `bus.create`, `bus.connect`, `bus.use`, `bus.buses` et `bus.disconnec
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. Champs d'en-tête optionnels : `THREAD <token>`, `UNIT <token>`, `SEQ <n>`, `AS-OF <iso>@<sha>`.
 
 ## Règles d'or
 

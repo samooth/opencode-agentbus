@@ -73,6 +73,9 @@ If you do not pass `aliases`, register them at runtime with `bus_alias`. To obta
 | `bus_send` | Send a message with an envelope (sender = calling session; `steer: true` only for `CORRECCIÓN`/`ALERT`, rejected otherwise) |
 | `bus_read` | Read the full text of bus messages already delivered to a session (alias must exist; `limit` 1–100, default 8) |
 | `bus_inbox` | List messages in the plugin's persisted pending registry, not yet delivered (on demand, no polling) |
+| `bus_peek` | Show bodies of pending (not yet delivered) messages |
+| `bus_drain` | Withdraw pending messages without delivering them |
+| `bus_cancel` | Withdraw one pending message by ID or thread |
 | `bus_directory` | List aliases and sessions in the project |
 | `bus_alias` | Register alias → session ID (persistent) |
 | `bus_disconnect` | Disconnect an alias from the active bus (or from `bus` if provided); fails if the alias is absent |
@@ -101,7 +104,7 @@ the conversation and consume no inference.
   (`lead`, `dev` or `reviewer`). The same modal can view current aliases, show the full report and
   disconnect an alias. Subagent sessions are excluded, already-connected ones are marked and the
   order is stable.
-- **`/bus-report`** — full state: active bus, aliases/roles, counters and recent deliveries.
+- **`/bus-report`** — full state: active bus, aliases/roles, counters and recent deliveries (compact plain-text dialog summary with dates; select a delivery to read its full message; full report written to `.opencode/agentbus-report.md`).
   `audit` is the deliveries-only subset of this report.
 
 `/bus-connect <bus> <alias> <role>` connects the calling session to a named shared bus.
@@ -141,7 +144,7 @@ talk to the same aliases. Counters and audit stay separated per project. Legacy 
 — @lead
 ```
 
-`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`.
+`TYPE` ∈ `QUESTION | REPORT | DECISION | CORRECCIÓN | ALERT | INFO`. Optional header fields: `THREAD <token>`, `UNIT <token>`, `SEQ <n>`, `AS-OF <iso>@<sha>`.
 
 ## Golden rules
 
