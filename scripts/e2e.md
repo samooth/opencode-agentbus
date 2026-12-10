@@ -56,7 +56,15 @@ No ejecutable sin reiniciar el servidor con la opción activa:
 La lógica del hook está cubierta en proceso por
 `E2E hook: el texto de un bus_send real pasa requireEnvelope solo en la sesión destino`
 (`test/agentbus.test.ts`), incluida la interacción con texto real de `bus_send`.
-Pendiente solo la confirmación de que el servidor OpenCode invoca el hook igual en vivo.
+
+**Registrado 2026-12-11 (parcial):** se activó la opción en la config global y, tras
+reiniciar, los prompts normales de texto plano quedaron rechazados en vivo (el usuario
+tuvo que restaurar el backup para poder prompts): el servidor invoca el hook y este
+rechaza lo que no es un sobre válido. La prueba no llegó a ejecutarse con la opción
+activa para (3), así que el paso de entregas `bus_send` bajo el hook sigue verificado
+solo en proceso; para completarlo sin afectar las sesiones normales, repetir el
+experimento con la opción solo en un proyecto desechable (`opencode.jsonc` local en
+un directorio temporal) en vez de en la config global.
 
 ## D. session.context sin cursor (limitación aceptada)
 
