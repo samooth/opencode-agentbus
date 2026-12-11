@@ -491,7 +491,7 @@ test("overview sin `self` inventado y con parentID; report con schemaVersion rea
 
   const report = await inst.handlers.report({ format: "json" }, {});
   const data = JSON.parse(report.text);
-  assert.equal(data.schemaVersion, "0.4.0");
+  assert.equal(data.schemaVersion, "0.4.1");
   assert.equal("schemaHash" in data, false);
 });
 

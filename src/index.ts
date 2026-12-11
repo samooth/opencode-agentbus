@@ -17,7 +17,7 @@ import {
   sortAuditEntries,
 } from "./protocol.js";
 
-export const PLUGIN_VERSION = "0.4.0";
+export const PLUGIN_VERSION = "0.4.1";
 
 interface PendingMessage {
   id: string;

@@ -4,7 +4,7 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-11
 
 ### Added
 
