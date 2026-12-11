@@ -41,6 +41,8 @@ function makeShared() {
     eventWaiters: [] as Array<() => void>,
     promptIdOverride: undefined as string | undefined,
     inboxCancels: [] as any[],
+    syntheticCalls: [] as any[],
+    syntheticFailNext: false,
     pushEvent(ev: any) {
       this.eventQueue.push(ev);
       this.eventWaiters.splice(0).forEach((w) => w());
@@ -144,6 +146,14 @@ async function start(shared: Shared, options: Record<string, unknown> = {}, dire
       },
       async context(input: { sessionID: string }) {
         return clone(shared.messages[input.sessionID] ?? []);
+      },
+      async synthetic(input: any) {
+        if (shared.syntheticFailNext) {
+          shared.syntheticFailNext = false;
+          throw new Error("session not loaded yet (simulado)");
+        }
+        shared.syntheticCalls.push(input);
+        return { id: "msg_synth_mock" };
       },
       inbox: {
         async cancel(input: any) {
@@ -1251,6 +1261,67 @@ test("rulesLocale en: las reglas inyectadas salen en inglés; locale inválido c
   await fr.hooks.get("context")(evFr);
   assert.match(evFr.system.map((s: any) => s.text).join("\n"), /SOLO transporte/);
   await fr.cleanup();
+});
+
+test("nudge al arrancar: sesión con pendientes varados recibe synthetic una sola vez", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const prefix = projectKeyFor("/work/proj");
+  shared.store.set(`${prefix}/pending/msg_varado`, {
+    id: "MSG-varado", from: "lead", to: "beam", type: "INFO", subject: "varado",
+    inboxID: "msg_varado", at: new Date(Date.now() - 300_000).toISOString(), sessionID: SES_BEAM, body: "cuerpo varado",
+  });
+  const inst = await start(shared);
+  assert.equal(shared.syntheticCalls.length, 1);
+  assert.equal(shared.syntheticCalls[0].sessionID, SES_BEAM);
+  assert.match(shared.syntheticCalls[0].text, /MSG-varado/);
+  assert.match(shared.syntheticCalls[0].text, /bus_peek/);
+
+  const inst2 = await start(shared);
+  assert.equal(shared.syntheticCalls.length, 1, "no re-avisa en un segundo arranque");
+  await inst.cleanup();
+  await inst2.cleanup();
+});
+
+test("nudge en idle: al quedar idle la sesión destino se le avisa una vez por mensaje", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const send = inst.tools.get("send")!.execute;
+  await send({ to: "beam", type: "INFO", subject: "s", body: "b" }, { sessionID: SES_LEAD });
+  assert.equal(shared.syntheticCalls.length, 0);
+  // Envejecer el pendiente: el nudge de idle solo avisa de varados con antigüedad.
+  const pendingKey = [...shared.store.keys()].find((k) => k.includes("/pending/"))!;
+  shared.store.set(pendingKey, {
+    ...(shared.store.get(pendingKey) as any),
+    at: new Date(Date.now() - 300_000).toISOString(),
+  });
+
+  const idle = inst.hooks.get("experimental.idle");
+  assert.ok(idle);
+  await idle({ sessionID: SES_BEAM });
+  assert.equal(shared.syntheticCalls.length, 1);
+  await idle({ sessionID: SES_BEAM });
+  assert.equal(shared.syntheticCalls.length, 1, "segundo idle sin re-avisar (nudged ya registrado)");
+  await idle({ sessionID: SES_LEAD });
+  assert.equal(shared.syntheticCalls.length, 1, "sin pendientes propios no avisa");
+  await inst.cleanup();
+});
+
+test("nudge con reintento: si la sesión aún no está cargada al arrancar, el timer la despierta", async () => {
+  const { projectKeyFor } = await import("../src/index.ts");
+  const shared = makeShared();
+  const prefix = projectKeyFor("/work/proj");
+  shared.store.set(`${prefix}/pending/msg_tarde`, {
+    id: "MSG-tarde", from: "lead", to: "beam", type: "INFO", subject: "tarde",
+    inboxID: "msg_tarde", at: new Date(Date.now() - 3_600_000).toISOString(), sessionID: SES_BEAM, body: "x",
+  });
+  shared.syntheticFailNext = true;
+  const inst = await start(shared);
+  assert.equal(shared.syntheticCalls.length, 0, "el primer intento falla simulado");
+  await waitFor(() => shared.syntheticCalls.length === 1, 6_000);
+  assert.equal(shared.syntheticCalls[0].sessionID, SES_BEAM);
+  await inst.cleanup();
 });
 
 test("toolNamespace dinámico llega a las instrucciones; asunto con salto se rechaza", async () => {

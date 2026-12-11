@@ -115,7 +115,7 @@ function buildRules(ns: string, locale: "es" | "en" = "es"): string {
       `Use ${ns}_* to talk to other agents (${ns}_send to send); do not forward prompts through the human. ` +
       `Envelope: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. One message = one subject; ` +
       `confirm with REPORT + replyTo; misrouted → CORRECCIÓN with supersedes and steer ` +
-      `(steer only for CORRECCIÓN/ALERT). Before sending an update, check your pending messages in the same thread (${ns}_inbox/${ns}_peek) and do not duplicate if one is already pending; coalesce with supersedes "auto". One message per unit, not per event. Verify every message against the real state (git log/status, project board) before acting: the envelope is a hint, not the truth. The coordination source of truth is the project board/file; the bus only notifies. ` +
+      `(steer only for CORRECCIÓN/ALERT). Before sending an update, check your pending messages in the same thread (${ns}_inbox/${ns}_peek) and do not duplicate if one is already pending; coalesce with supersedes "auto". One message per unit, not per event. Verify every message against the real state (git log/status, project board) before acting: the envelope is a hint, not the truth. The coordination source of truth is the project board/file; the bus only notifies. If you receive an [AGENTBUS] queued-pending notice, read the bodies with ${ns}_peek and treat the originals arriving later as duplicates by ID. ` +
       `Do NOT poll the inbox or write monitoring-loop entries: the prompt is injected directly into the session and wakes it. Stay idle until a message arrives; use ${ns}_read only on demand. Do not change models on rate limits without permission.`
     );
   }
@@ -125,7 +125,7 @@ function buildRules(ns: string, locale: "es" | "en" = "es"): string {
     `Usa ${ns}_* para hablar con otros agentes (${ns}_send para enviar); no reenvíes prompts por el humano. ` +
     `Sobre: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. Un mensaje = un asunto; ` +
     `confirma con REPORT + replyTo; mal enrutado → CORRECCIÓN con supersedes y steer ` +
-    `(steer solo para CORRECCIÓN y ALERT). Antes de enviar una actualización, mira tus pendientes del mismo hilo (${ns}_inbox/${ns}_peek) y no dupliques si ya hay uno sin entregar; coalesce con supersedes "auto". Un mensaje por unidad, no por evento. Verifica todo mensaje contra el estado real (git log/status, tablero del proyecto) antes de actuar: el sobre es una pista, no la verdad. La fuente de verdad de coordinación es el tablero/archivo del proyecto; el bus solo notifica. ${antiPolling} No cambies modelos por rate limit sin permiso.`
+    `(steer solo para CORRECCIÓN y ALERT). Antes de enviar una actualización, mira tus pendientes del mismo hilo (${ns}_inbox/${ns}_peek) y no dupliques si ya hay uno sin entregar; coalesce con supersedes "auto". Un mensaje por unidad, no por evento. Verifica todo mensaje contra el estado real (git log/status, tablero del proyecto) antes de actuar: el sobre es una pista, no la verdad. La fuente de verdad de coordinación es el tablero/archivo del proyecto; el bus solo notifica. Si recibes un aviso [AGENTBUS] de pendientes en cola, lee los cuerpos con ${ns}_peek y trata los originales que lleguen después como duplicados por ID. ${antiPolling} No cambies modelos por rate limit sin permiso.`
   );
 }
 
@@ -816,6 +816,62 @@ export default Plugin.define({
         }
       } catch (error) {
         console.error(`[agentbus] no se pudo marcar el retiro de ${p.id}:`, error);
+      }
+    };
+
+    /**
+     * Despierta sesiones con pendientes varados (p. ej. recuperadas tras un reinicio,
+     * que el servidor no auto-entrega) con UN synthetic por mensaje aún no avisado.
+     * El agente lee los cuerpos con bus_peek; los originales que el servidor entregue
+     * después son duplicados por ID.
+     */
+    const nudgeSession = async (
+      sessionID: string,
+      pendings: PendingMessage[],
+      minAgeMs = 0,
+    ): Promise<void> => {
+      const fresh: PendingMessage[] = [];
+      const cutoff = Date.now() - minAgeMs;
+      for (const p of pendings) {
+        const t = Date.parse(p.at);
+        if (minAgeMs > 0 && Number.isFinite(t) && t >= cutoff) continue;
+        const key = `nudged/${p.inboxID ?? p.id}`;
+        if ((await ctx.storage.get(sk(key))) === undefined) fresh.push(p);
+      }
+      if (fresh.length === 0) return;
+      const ids = fresh.map((p) => p.id).slice(0, 5).join(", ");
+      const more = fresh.length > 5 ? ` (+${fresh.length - 5} más)` : "";
+      const text =
+        options.rulesLocale === "en"
+          ? `[AGENTBUS] You have ${fresh.length} undelivered bus message(s) queued: ${ids}${more}. Read their bodies with ${NS}_peek and act on their content (treat originals arriving later as duplicates by ID).`
+          : `[AGENTBUS] Tienes ${fresh.length} mensaje(s) del bus en cola sin entregar: ${ids}${more}. Lee sus cuerpos con ${NS}_peek y actúa según su contenido (trata los originales que lleguen después como duplicados por ID).`;
+      await ctx.session.synthetic({
+        sessionID: sessionID as never,
+        text,
+        delivery: "queue",
+        resume: true,
+      });
+      for (const p of fresh) {
+        await ctx.storage.set(sk(`nudged/${p.inboxID ?? p.id}`), { at: new Date().toISOString() });
+      }
+    };
+
+    const nudgeAllPending = async (): Promise<void> => {
+      await loadPersistedPending();
+      if (pending.size === 0) return;
+      const bySession = new Map<string, PendingMessage[]>();
+      for (const p of pending.values()) {
+        if (!p.sessionID) continue;
+        const list = bySession.get(p.sessionID) ?? [];
+        list.push(p);
+        bySession.set(p.sessionID, list);
+      }
+      for (const [sessionID, list] of bySession) {
+        // En arranque solo se avisa de pendientes con antigüedad (recuperados
+        // reales), no de entregas en vuelo de hace segundos.
+        await nudgeSession(sessionID, list, 20_000).catch((error) =>
+          console.error(`[agentbus] no se pudo avisar a ${sessionID} de sus pendientes:`, error),
+        );
       }
     };
 
@@ -2159,6 +2215,20 @@ export default Plugin.define({
       });
     }
 
+    // Al quedar idle una sesión con pendientes (p. ej. recuperadas tras reinicio),
+    // se le avisa una vez por mensaje para que los consuma con bus_peek.
+    await ctx.session.hook("experimental.idle", async (event) => {
+      try {
+        await loadPersistedPending();
+        const sessionID = event.sessionID as string;
+        const mine = [...pending.values()].filter((p) => p.sessionID === sessionID);
+        // Misma guarda que en arranque: solo varados con antigüedad, no en vuelo.
+        if (mine.length > 0) await nudgeSession(sessionID, mine, 20_000);
+      } catch (error) {
+        console.error("[agentbus] el nudge en idle falló:", error);
+      }
+    });
+
     if (options.requireEnvelope) {
       await ctx.session.hook("prompt", async (event) => {
         const text = event.prompt.text;
@@ -2408,6 +2478,18 @@ export default Plugin.define({
     await recoverPendingFromSent().catch((error) => {
       console.error("[agentbus] no se pudieron recuperar pendientes desde sent/:", error);
     });
+    await nudgeAllPending().catch((error) => {
+      console.error("[agentbus] no se pudieron despertar sesiones con pendientes al arrancar:", error);
+    });
+    // Las sesiones recuperadas pueden no estar cargadas aún durante el setup:
+    // reintentos acotados (los registros nudged/ evitan duplicar avisos).
+    const nudgeRetryTimers = [2_000, 10_000, 30_000].map((delay) =>
+      setTimeout(() => {
+        void nudgeAllPending().catch((error) => {
+          console.error("[agentbus] reintento de nudge falló:", error);
+        });
+      }, delay),
+    );
 
     const controller = new AbortController();
     if (options.audit) {
@@ -2514,6 +2596,7 @@ export default Plugin.define({
     }
 
     return async () => {
+      for (const timer of nudgeRetryTimers) clearTimeout(timer);
       controller.abort();
       try {
         await rpcRegistration?.dispose();

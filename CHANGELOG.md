@@ -4,6 +4,15 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Stranded-pending nudge: after a restart (or when a session goes idle),
+  sessions with undelivered bus messages receive one synthetic notice per
+  message (`nudged/` records prevent repeats) pointing them to `bus_peek`,
+  since recovered queued items do not auto-deliver.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

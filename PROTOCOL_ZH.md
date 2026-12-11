@@ -47,4 +47,4 @@
 
 ## 6. 历史与审计
 
-插件在接纳前预登记每条消息的元数据和待处理记录，按收件箱 ID 保存 `session.inbox.delivered` 事件（幂等：重复投递不会重复计数），并持久化待处理条目以便重启后恢复；失败会被记录并存入 `audit-errors/`，而不是被静默吞掉。`bus_audit` 显示这些投递。消息登记到仓库后，用 API `/api/session/{id}/inbox` 清空服务端收件箱。默认保留全部审计历史；`auditRetention` 选项（0 = 不限制）会修剪超出设定数量的最旧投递（以及终态 sent、meta、cancelled 和 audit-errors 记录）。审计和状态视图会在已知时将别名解析为会话标题；`bus_audit` 接受 `alias`/`type`/`sessionID` 筛选和 `includeCancelled`，`bus_errors` 列出已记录的审计失败。报告仅列出总线投递，并单独计数非总线（无元数据）投递；TUI 对话框显示简洁的纯文本摘要（xlarge），完整的 Markdown 报告会写入 `.opencode/agentbus-report.md`。报告列表是交互式的：选择一条投递可查看其完整消息。
+插件在接纳前预登记每条消息的元数据和待处理记录，按收件箱 ID 保存 `session.inbox.delivered` 事件（幂等：重复投递不会重复计数），并持久化待处理条目以便重启后恢复；失败会被记录并存入 `audit-errors/`，而不是被静默吞掉。`bus_audit` 显示这些投递。消息登记到仓库后，用 API `/api/session/{id}/inbox` 清空服务端收件箱。默认保留全部审计历史；`auditRetention` 选项（0 = 不限制）会修剪超出设定数量的最旧投递（以及终态 sent、meta、cancelled 和 audit-errors 记录）。审计和状态视图会在已知时将别名解析为会话标题；`bus_audit` 接受 `alias`/`type`/`sessionID` 筛选和 `includeCancelled`，`bus_errors` 列出已记录的审计失败。报告仅列出总线投递，并单独计数非总线（无元数据）投递；TUI 对话框显示简洁的纯文本摘要（xlarge），完整的 Markdown 报告会写入 `.opencode/agentbus-report.md`。报告列表是交互式的：选择一条投递可查看其完整消息。重启后，队列消息不会自动投递：插件在启动时和进入 idle 时会对每个受影响的会话按每条消息发送一次 synthetic 提醒，使其通过 `bus_peek` 消费。
