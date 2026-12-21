@@ -102,8 +102,9 @@ La parte TUI (`./tui`) ofrece dos slash commands en diálogo: abren modales, nun
 la conversación y no consumen inferencia.
 
 - **`/bus-setup`** — lista numerada de sesiones raíz; la persona elige sesión, alias y rol (`lead`,
-  `dev` o `reviewer`). El mismo diálogo permite ver los alias actuales, ver el informe completo y
-  desconectar un alias. Se excluyen los subagentes, se marcan las sesiones ya conectadas y el orden
+  `dev` o `reviewer`). El mismo diálogo permite ver los alias actuales, inspeccionar los miembros de cualquier bus, crear un bus nuevo,
+  ver el informe completo y desconectar un alias. Los miembros de otros proyectos, worktrees
+  o subagentes se resuelven por ID, así que también se identifican. Se excluyen los subagentes, se marcan las sesiones ya conectadas y el orden
   es estable.
 - **`/bus-report`** — estado completo: bus activo, alias/roles, contadores y entregas recientes (resumen compacto en texto plano con fechas en el diálogo; elige una entrega para ver su mensaje completo; informe completo en `.opencode/agentbus-report.md`).
   `audit` es el subconjunto de entregas de este informe.

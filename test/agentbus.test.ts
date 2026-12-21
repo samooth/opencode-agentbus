@@ -43,6 +43,7 @@ function makeShared() {
     inboxCancels: [] as any[],
     syntheticCalls: [] as any[],
     syntheticFailNext: false,
+    getSessions: {} as Record<string, { id: string; title: string }>,
     pushEvent(ev: any) {
       this.eventQueue.push(ev);
       this.eventWaiters.splice(0).forEach((w) => w());
@@ -135,6 +136,13 @@ async function start(shared: Shared, options: Record<string, unknown> = {}, dire
         const metaBefore = input?.id ? shared.store.has([...shared.store.keys()].find((k) => k.endsWith(`meta/${input.id}`)) ?? "") : false;
         shared.promptCalls.push({ ...input, metaExistedBefore: metaBefore });
         return { id: shared.promptIdOverride ?? input?.id ?? `msg_mock${shared.promptCalls.length}` };
+      },
+      async get(input: { sessionID: string }) {
+        const external = shared.getSessions[input.sessionID];
+        if (external) return clone(external);
+        const listed = shared.sessions.find((s) => s.id === input.sessionID);
+        if (listed) return clone(listed);
+        throw new Error(`sesión no encontrada: ${input.sessionID}`);
       },
       async list(input?: { limit?: number; cursor?: string }) {
         const limit = input?.limit ?? 100;
@@ -491,7 +499,7 @@ test("overview sin `self` inventado y con parentID; report con schemaVersion rea
 
   const report = await inst.handlers.report({ format: "json" }, {});
   const data = JSON.parse(report.text);
-  assert.equal(data.schemaVersion, "0.4.1");
+  assert.equal(data.schemaVersion, "0.5.0");
   assert.equal("schemaHash" in data, false);
 });
 
@@ -1283,7 +1291,7 @@ test("nudge al arrancar: sesión con pendientes varados recibe synthetic una sol
   await inst2.cleanup();
 });
 
-test("nudge en idle: al quedar idle la sesión destino se le avisa una vez por mensaje", async () => {
+test("sin nudge en idle: no se registra hook experimental.idle", async () => {
   const shared = makeShared();
   const inst = await start(shared);
   await registerBasic(inst);
@@ -1297,14 +1305,10 @@ test("nudge en idle: al quedar idle la sesión destino se le avisa una vez por m
     at: new Date(Date.now() - 300_000).toISOString(),
   });
 
-  const idle = inst.hooks.get("experimental.idle");
-  assert.ok(idle);
-  await idle({ sessionID: SES_BEAM });
-  assert.equal(shared.syntheticCalls.length, 1);
-  await idle({ sessionID: SES_BEAM });
-  assert.equal(shared.syntheticCalls.length, 1, "segundo idle sin re-avisar (nudged ya registrado)");
-  await idle({ sessionID: SES_LEAD });
-  assert.equal(shared.syntheticCalls.length, 1, "sin pendientes propios no avisa");
+  // Sin hook de idle: el transporte natural queue+resume no se fuerza por turno
+  // (el nudge queda solo para el arranque, caso recuperación tras reinicio).
+  assert.equal(inst.hooks.get("experimental.idle"), undefined);
+  assert.equal(shared.syntheticCalls.length, 0);
   await inst.cleanup();
 });
 
@@ -1322,6 +1326,128 @@ test("nudge con reintento: si la sesión aún no está cargada al arrancar, el t
   await waitFor(() => shared.syntheticCalls.length === 1, 6_000);
   assert.equal(shared.syntheticCalls[0].sessionID, SES_BEAM);
   await inst.cleanup();
+});
+
+test("títulos de sesiones ajenas al proyecto (p. ej. worktree) se resuelven por ID", async () => {
+  const shared = makeShared();
+  const externalID = "ses_external0000000000001";
+  shared.getSessions[externalID] = { id: externalID, title: "zig-ai auditor" };
+  const inst = await start(shared);
+  await registerBasic(inst);
+  const alias = inst.tools.get("alias")!.execute;
+  const reg = await alias({ alias: "auditor", sessionID: externalID, role: "reviewer" }, { sessionID: SES_LEAD });
+  assert.equal(reg.metadata?.error, undefined, JSON.stringify(reg));
+
+  const overview = await inst.handlers.overview({}, {});
+  const row = overview.aliases.find((a: any) => a.alias === "auditor");
+  assert.equal(row?.title, "zig-ai auditor");
+  const bus = overview.buses.find((b: any) => b.active);
+  const member = bus.members.find((m: any) => m.alias === "auditor");
+  assert.equal(member?.title, "zig-ai auditor");
+
+  // Otra sesión no listada también aparece en el texto del alias del bus activo.
+  const status = inst.tools.get("status")!.execute;
+  const res = await status({}, { sessionID: SES_LEAD });
+  assert.match(res.content, /auditor \(zig-ai auditor\)/);
+
+  // Una segunda consulta usa la caché (get no se repite): borrar el externo no cambia nada.
+  delete shared.getSessions[externalID];
+  const overview2 = await inst.handlers.overview({}, {});
+  assert.equal(overview2.aliases.find((a: any) => a.alias === "auditor")?.title, "zig-ai auditor");
+  await inst.cleanup();
+});
+
+test("buildMainMenuOptions: categorías y orden estable", async () => {
+  const { buildMainMenuOptions } = await import("../src/tui.ts");
+  const options = buildMainMenuOptions({ currentBus: "pruebas", aliases: [], counters: { pending: 0 } });
+  assert.deepEqual(
+    options.map((o: any) => o.value),
+    ["add", "bus", "members", "remove", "view", "report", "done"],
+  );
+  assert.deepEqual(
+    options.map((o: any) => o.category),
+    ["GESTIÓN", "GESTIÓN", "GESTIÓN", "GESTIÓN", "CONSULTA", "CONSULTA", "SALIR"],
+  );
+  assert.match(options[1].description ?? "", /pruebas/);
+});
+
+test("RPC createBus: crea un bus vacío y valida el nombre", async () => {
+  const shared = makeShared();
+  const inst = await start(shared);
+  const ctx = { error: (type: string, message: string, data: unknown) => ({ type, message, data }) };
+
+  const bad = await inst.handlers.createBus({ bus: "con espacio" }, ctx);
+  assert.equal(bad.type, "invalid_bus");
+  const bad2 = await inst.handlers.createBus({ bus: "__proto__" }, ctx);
+  assert.equal(bad2.type, "invalid_bus");
+
+  const ok = await inst.handlers.createBus({ bus: "nuevo" }, ctx);
+  assert.deepEqual(ok, { ok: true, created: true });
+  const again = await inst.handlers.createBus({ bus: "nuevo" }, ctx);
+  assert.deepEqual(again, { ok: true, created: false }, "un bus existente no se recrea ni vacía");
+  const overview = await inst.handlers.overview({}, {});
+  assert.ok(overview.buses.find((b: any) => b.name === "nuevo"));
+  assert.equal(overview.currentBus, "default", "crear no activa");
+  await inst.cleanup();
+});
+
+test("buildBusPickerOptions: activo primero, resto ordenado y opción de crear bus", async () => {
+  const { buildBusPickerOptions } = await import("../src/tui.ts");
+  const options = buildBusPickerOptions(
+    [
+      { name: "zeta", active: false, members: [] },
+      { name: "activo", active: true, members: [{ alias: "dev", sessionID: SES_LEAD, role: "dev", title: "Sesión dev" }] },
+      { name: "alfa", active: false, members: [] },
+    ],
+    { includeNew: true },
+  );
+  assert.deepEqual(
+    options.map((o: any) => o.value),
+    ["activo", "alfa", "zeta", "__new__"],
+  );
+  assert.equal(options[0].category, "ACTIVO");
+  assert.match(options[0].description ?? "", /dev \(Sesión dev\)/);
+  assert.equal(options[options.length - 1].category, "NUEVO");
+});
+
+test("resolveLocation: usa location de contexto, luego default(), y cae a cwd", async () => {
+  const { resolveLocation } = await import("../src/tui.ts");
+  assert.deepEqual(resolveLocation({ location: { directory: "/proj" } }, "/cwd"), { directory: "/proj" });
+  assert.deepEqual(
+    resolveLocation({ data: { location: { default: () => ({ directory: "/default" }) } } }, "/cwd"),
+    { directory: "/default" },
+  );
+  assert.deepEqual(resolveLocation({}, "/cwd"), { directory: "/cwd" });
+  assert.deepEqual(resolveLocation({ location: { directory: "" } }, "/cwd"), { directory: "/cwd" });
+});
+
+test("buildAliasOptions: ordenado, agrupado por rol, con título y sesión en el pie", async () => {
+  const { buildAliasOptions } = await import("../src/tui.ts");
+  const options = buildAliasOptions([
+    { alias: "zeta", sessionID: SES_THIRD, role: "dev" },
+    { alias: "auditor", sessionID: SES_LEAD, role: "reviewer", title: "zig-ai auditor" },
+    { alias: "tester1", sessionID: SES_BEAM, role: "dev", title: "tester1" },
+  ]);
+  assert.deepEqual(options.map((o: any) => o.value), ["auditor", "tester1", "zeta"]);
+  assert.equal(options[0].category, "REVIEWER");
+  assert.equal(options[0].description, "reviewer · zig-ai auditor");
+  assert.equal(options[0].footer, SES_LEAD);
+  assert.equal(options[1].description, "dev", "el título igual al alias no se duplica");
+  assert.equal(options[1].category, "DEV");
+});
+
+test("formatBusMembers: alias con título, sin duplicar cuando coincide, y +N restantes", async () => {
+  const { formatBusMembers } = await import("../src/tui.ts");
+  const text = formatBusMembers(
+    [
+      { alias: "auditor", sessionID: SES_LEAD, role: "reviewer", title: "zig-ai auditor" },
+      { alias: "tester1", sessionID: SES_BEAM, role: "dev", title: "tester1" },
+      { alias: "dev", sessionID: SES_THIRD, role: "dev" },
+      { alias: "extra", sessionID: SES_THIRD, role: "dev" },
+    ],
+    3,
+  );
+  assert.equal(text, "auditor (zig-ai auditor), tester1, dev +1");
 });
 
 test("toolNamespace dinámico llega a las instrucciones; asunto con salto se rechaza", async () => {

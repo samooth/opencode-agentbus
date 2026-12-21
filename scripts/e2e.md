@@ -66,6 +66,16 @@ solo en proceso; para completarlo sin afectar las sesiones normales, repetir el
 experimento con la opción solo en un proyecto desechable (`opencode.jsonc` local en
 un directorio temporal) en vez de en la config global.
 
+**Completado 2026-12-13 en proyecto desechable** (`/tmp/opencode/hooktest`, sesión
+propia, sin tocar la config global): prompt plano → **rechazado al admitir**
+(HTTP 500, `invalid_envelope` en `SessionPrompt.prepare`, inbox vacío, sin turno);
+sobre válido dirigido a la sesión → admitido y entregado. Conclusión clave: el hook
+`prompt` corre en la **admisión**, no en la entrega — por tanto no puede descartar
+ítems ya encolados al llegar su turno de entrega. Descartar al entregar y entregar
+en lote requieren API de inbox en el plugin (`session.inbox.list/cancel`, hoy fuera
+del dominio `SessionDomain`) o un hook de pre-entrega: petición upstream pendiente
+de redactar/enviar cuando se decida.
+
 ## D. session.context sin cursor (limitación aceptada)
 
 Los tipos del SDK (`SessionContextInput`) solo aceptan `sessionID`: no hay

@@ -102,8 +102,9 @@ The TUI part (`./tui`) provides two modal slash commands: they open dialogs, nev
 the conversation and consume no inference.
 
 - **`/bus-setup`** — numbered list of root sessions; the person picks a session, alias and role
-  (`lead`, `dev` or `reviewer`). The same modal can view current aliases, show the full report and
-  disconnect an alias. Subagent sessions are excluded, already-connected ones are marked and the
+  (`lead`, `dev` or `reviewer`). The same modal can view current aliases, inspect the members of any bus, create a new bus,
+  show the full report and disconnect an alias. Members living in other projects, worktrees
+  or subagent sessions are resolved by ID, so they are identified too. Subagent sessions are excluded, already-connected ones are marked and the
   order is stable.
 - **`/bus-report`** — full state: active bus, aliases/roles, counters and recent deliveries (compact plain-text dialog summary with dates; select a delivery to read its full message; full report written to `.opencode/agentbus-report.md`).
   `audit` is the deliveries-only subset of this report.

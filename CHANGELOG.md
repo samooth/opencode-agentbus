@@ -4,6 +4,33 @@ All notable changes to opencode-agentbus are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-21
+
+### Changed
+
+- Ordinary queued delivery is left natural: the per-turn idle nudge was removed
+  (it defeated `quiet`); the stranded-pending nudge now runs only at startup.
+
+### Fixed
+
+- TUI RPC calls fall back to `process.cwd()` when the TUI context has no
+  location, avoiding `rpc.unavailable: agentbus`; the error dialog now explains
+  the per-location registration when it still happens.
+
+### Added
+
+- Bus members living in other projects, worktrees or subagent sessions resolve
+  their session title by ID (`session.get`) and are shown everywhere (overview,
+  status, reports, audit); `/bus-setup` gains a "view members of a bus" dialog
+  listing alias, role, title and sessionID.
+- Create a bus directly from the `/bus-setup` bus picker (new RPC `createBus`): the
+  bus is created empty and activated.
+- TUI polish: the `/bus-setup` menu is grouped by category (GESTIÓN / CONSULTA /
+  SALIR), the bus picker shows the active bus first with member titles, and the
+  report list groups the summary separately from deliveries with their IDs as
+  footers; the alias view is a searchable list grouped by role (role · title,
+  sessionID in the footer) that opens a detail card.
+
 ## [0.4.1] - 2026-12-11
 
 ### Added
@@ -11,7 +38,9 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - Stranded-pending nudge: after a restart (or when a session goes idle),
   sessions with undelivered bus messages receive one synthetic notice per
   message (`nudged/` records prevent repeats) pointing them to `bus_peek`,
-  since recovered queued items do not auto-deliver.
+  since recovered queued items do not auto-deliver. Ordinary queued delivery
+  stays natural (queue+resume wakes idle sessions); there is deliberately no
+  per-turn idle nudge.
 
 ## [0.4.0] - 2026-12-11
 

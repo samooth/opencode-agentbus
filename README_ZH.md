@@ -94,7 +94,7 @@ tu-proyecto/.opencode/plugins/agentbus/   # este repo, con src/index.ts y PROTOC
 
 TUI 部分（`./tui`）提供两个对话框式 slash 命令：它们打开模态框，从不向对话写入数据，也不消耗推理。
 
-- **`/bus-setup`** — 根会话的编号列表；用户选择会话、别名和角色（`lead`、`dev` 或 `reviewer`）。同一对话框还能查看当前别名、查看完整报告以及断开别名。子 agent 被排除，已连接的会话有标记，顺序稳定。
+- **`/bus-setup`** — 根会话的编号列表；用户选择会话、别名和角色（`lead`、`dev` 或 `reviewer`）。同一对话框还能查看当前别名、查看任意总线的成员、创建新总线、查看完整报告以及断开别名。位于其他项目、worktree 或子 agent 会话中的成员也会按 ID 解析，因此同样可以识别。子 agent 被排除，已连接的会话有标记，顺序稳定。
 - **`/bus-report`** — 完整状态：当前总线、别名/角色、计数器和最近的投递记录（对话框中显示带日期的简洁纯文本摘要；点选一条投递可查看完整消息；完整报告写入 `.opencode/agentbus-report.md`）。`audit` 只是此报告中「仅投递记录」的子集。
 
 `/bus-connect <bus> <alias> <role>` 把当前会话连接到具名共享总线。

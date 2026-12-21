@@ -122,6 +122,25 @@ export const AgentBus = Rpc.define({
         alias_conflict: validationErrorSchema,
       },
     },
+    createBus: {
+      input: {
+        type: "object",
+        properties: {
+          bus: { type: "string" },
+        },
+        required: ["bus"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" }, created: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+      errors: {
+        invalid_bus: validationErrorSchema,
+      },
+    },
     use: {
       input: {
         type: "object",

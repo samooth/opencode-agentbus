@@ -45,20 +45,133 @@ const alertWide = async (context: any, title: string, message: string): Promise<
   await withWideDialog(context, context.ui.dialog.alert({ title, message }));
 };
 
-/** El RPC está registrado por ubicación: sin `location` cae en el directorio por
- * defecto del servidor y responde `rpc.unavailable`. */
+/**
+ * Ubicación para el RPC (se registra por ubicación): la del contexto, su
+ * default, o el cwd del proceso como último recurso. Sin ninguna de ellas la
+ * llamada cae en el directorio por defecto del servidor y responde
+ * `rpc.unavailable`.
+ */
+const describeForDialog = (error: unknown): string => {
+  const text = describe(error);
+  return text.includes("rpc.unavailable")
+    ? `${text}\n\nEl RPC se registra por ubicación: abre OpenCode desde el directorio del proyecto o configura el plugin en la config global, y reinicia.`
+    : text;
+};
+
+export function resolveLocation(context: any, cwd: string = process.cwd()): { directory: string } {
+  const fromContext = context?.location ?? context?.data?.location?.default?.();
+  if (fromContext && typeof fromContext.directory === "string" && fromContext.directory) {
+    return fromContext;
+  }
+  return { directory: cwd };
+}
+
 const busFor = (context: any): BusClient => {
   const raw = context.client.rpc(AgentBus);
-  const options = { location: context.location ?? context.data?.location?.default?.() };
+  const options = { location: resolveLocation(context) };
   return {
     overview: (input: unknown = {}) => raw.overview(input as never, options),
     setAlias: (input: unknown) => raw.setAlias(input as never, options),
     use: (input: unknown) => raw.use(input as never, options),
+    createBus: (input: unknown) => raw.createBus(input as never, options),
     disconnect: (input: unknown) => raw.disconnect(input as never, options),
     audit: (input: unknown) => raw.audit(input as never, options),
     message: (input: unknown) => raw.message(input as never, options),
     report: (input: unknown) => raw.report(input as never, options),
   } as unknown as BusClient;
+};
+
+interface BusMember {
+  alias: string;
+  sessionID: string;
+  role: string;
+  title?: string;
+}
+
+/** Etiqueta corta de miembros para descripciones de diálogo: alias (título), máx. `max`. */
+export function formatBusMembers(members: BusMember[], max = 3): string {
+  const shown = members
+    .slice(0, max)
+    .map((m) => (m.title && m.title !== m.alias ? `${m.alias} (${m.title})` : m.alias));
+  const rest = members.length - shown.length;
+  return shown.join(", ") + (rest > 0 ? ` +${rest}` : "");
+}
+
+export interface AliasOption {
+  title: string;
+  value: string;
+  description?: string;
+  footer?: string;
+  category?: string;
+}
+
+/** Aliases del bus activo como lista: agrupados por rol, con título y sessionID en el pie. */
+export function buildAliasOptions(
+  aliases: Array<{ alias: string; sessionID: string; role: string; title?: string }>,
+): AliasOption[] {
+  return [...aliases]
+    .sort((a, b) => a.alias.localeCompare(b.alias))
+    .map((a) => ({
+      title: a.alias,
+      value: a.alias,
+      description: a.role + (a.title && a.title !== a.alias ? ` · ${a.title}` : ""),
+      footer: a.sessionID,
+      category: a.role.toUpperCase(),
+    }));
+}
+
+export interface BusPickerOption {
+  title: string;
+  value: string;
+  description?: string;
+  category?: string;
+}
+
+/** Opciones del selector de buses: activo primero, resto ordenado, y opcionalmente «crear nuevo». */
+export function buildBusPickerOptions(
+  buses: Array<{ name: string; active: boolean; members: BusMember[] }>,
+  opts: { includeNew?: boolean } = {},
+): BusPickerOption[] {
+  const ordered = [...buses].sort(
+    (a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name),
+  );
+  const options: BusPickerOption[] = ordered.map((b) => ({
+    title: b.name,
+    value: b.name,
+    description: `${b.members.length} miembros${b.members.length ? ` · ${formatBusMembers(b.members, 3)}` : ""}`,
+    category: b.active ? "ACTIVO" : "OTROS BUSES",
+  }));
+  if (opts.includeNew) {
+    options.push({
+      title: "Crear un bus nuevo…",
+      value: "__new__",
+      description: "Nombre nuevo; se crea vacío y se activa",
+      category: "NUEVO",
+    });
+  }
+  return options;
+}
+
+/** Pide un nombre de bus válido (re-pregunta con el motivo) o undefined si cancela. */
+const askBusName = async (context: any, title = "Nombre del bus"): Promise<string | undefined> => {
+  const ask = (): Promise<string | undefined> =>
+    withWideDialog(
+      context,
+      context.ui.dialog.prompt({
+        title,
+        description: "Token sin espacios (p. ej. pruebas)",
+        placeholder: "pruebas",
+      }),
+    );
+  let name = await ask();
+  while (name && !isValidBusName(name)) {
+    await context.ui.dialog.alert({
+      title: "Nombre de bus no válido",
+      message: `"${name}" no es válido: usa un solo token sin espacios ni símbolos (no reservado).`,
+    });
+    name = await ask();
+  }
+  return name || undefined;
 };
 
 interface ReportData {
@@ -150,6 +263,8 @@ export interface ReportOption {
   title: string;
   value: string;
   description?: string;
+  footer?: string;
+  category?: string;
 }
 
 /** Opciones de la lista interactiva del informe: resumen primero, luego entregas del bus (máx. 15). */
@@ -160,6 +275,7 @@ export function buildReportOptions(data: ReportData): ReportOption[] {
       title: "Resumen del informe",
       value: "__summary__",
       description: `enviados ${counters.sent ?? 0} · entregados ${counters.delivered ?? 0} · pendientes ${counters.pending ?? 0} · errores ${counters.auditErrors ?? 0}`,
+      category: "RESUMEN",
     },
   ];
   for (const e of (data.audit ?? []).filter((x) => x.id).slice(0, 15)) {
@@ -170,6 +286,8 @@ export function buildReportOptions(data: ReportData): ReportOption[] {
       title: (e.subject || e.type || "INFO").slice(0, 70),
       value: e.id,
       description: `${when} · ${e.type || "INFO"} · ${fromLabel} → ${toLabel}`,
+      footer: e.id.slice(0, 28),
+      category: "ENTREGAS DEL BUS (enter abre el mensaje)",
     });
   }
   return options;
@@ -215,34 +333,76 @@ const showInteractiveReport = async (context: any, bus: BusClient): Promise<void
   }
 };
 
+export interface MainMenuOption {
+  title: string;
+  value: string;
+  description?: string;
+  category?: string;
+}
+
+/** Menú principal de /bus-setup, agrupado por categoría y en orden estable. */
+export function buildMainMenuOptions(overview: {
+  currentBus: string;
+  aliases: unknown[];
+  counters: { pending: number };
+}): MainMenuOption[] {
+  return [
+    {
+      title: "Añadir o actualizar una sesión",
+      value: "add",
+      description: "Elige una sesión real y asígnale alias y rol",
+      category: "GESTIÓN",
+    },
+    {
+      title: "Cambiar de bus activo",
+      value: "bus",
+      description: `Ahora: ${overview.currentBus}. Ver buses y miembros`,
+      category: "GESTIÓN",
+    },
+    {
+      title: "Ver miembros de un bus",
+      value: "members",
+      description: "Alias, rol, título y sessionID de cada miembro (incluidos otros proyectos)",
+      category: "GESTIÓN",
+    },
+    {
+      title: "Quitar una sesión del bus",
+      value: "remove",
+      description: "Desconecta un alias del bus activo",
+      category: "GESTIÓN",
+    },
+    {
+      title: "Ver alias y roles",
+      value: "view",
+      description: `Alias del bus ${overview.currentBus}`,
+      category: "CONSULTA",
+    },
+    {
+      title: "Ver informe del bus",
+      value: "report",
+      description: "Resumen, entregas recientes (enter abre el mensaje) y fichero completo",
+      category: "CONSULTA",
+    },
+    { title: "Terminar", value: "done", category: "SALIR" },
+  ];
+}
+
 async function configure(context: any, bus: BusClient): Promise<void> {
   while (true) {
     const overview = await bus.overview();
-    const choice = await context.ui.dialog.select({
-      title: `Agent Bus · bus ${overview.currentBus} · ${overview.aliases.length} alias · ${overview.counters.pending} pendientes · entrega ${overview.delivery}`,
-      options: [
-        {
-          title: "Añadir o actualizar una sesión",
-          value: "add",
-          description: "Elige una sesión real y asígnale alias y rol",
-        },
-        {
-          title: "Cambiar de bus activo",
-          value: "bus",
-          description: `Ahora: ${overview.currentBus}. Ver buses y miembros`,
-        },
-        { title: "Ver alias y roles", value: "view" },
-        { title: "Ver informe del bus", value: "report" },
-        { title: "Quitar una sesión del bus", value: "remove" },
-        { title: "Terminar", value: "done" },
-      ],
-    });
+    const choice = await withWideDialog(
+      context,
+      context.ui.dialog.select({
+        title: `Agent Bus · bus ${overview.currentBus} · ${overview.aliases.length} alias · ${overview.counters.pending} pendientes · entrega ${overview.delivery}`,
+        options: buildMainMenuOptions(overview),
+      }),
+    );
     if (!choice || choice === "done") break;
     if (choice === "bus") {
       const buses = (overview.buses ?? []) as Array<{
         name: string;
         active: boolean;
-        members: Array<{ alias: string }>;
+        members: Array<{ alias: string; sessionID: string; role: string; title?: string }>;
       }>;
       if (buses.length === 0) {
         await context.ui.dialog.alert({
@@ -251,17 +411,35 @@ async function configure(context: any, bus: BusClient): Promise<void> {
         });
         continue;
       }
-      const busName = await context.ui.dialog.select({
-        title: "Bus activo en este proyecto",
-        options: buses.map((b) => ({
-          title: `${b.active ? "● " : ""}${b.name}`,
-          value: b.name,
-          description: `${b.members.length} miembros${b.active ? " · ACTIVO" : ""}${b.members.length ? ` · ${b.members.map((m) => m.alias).join(", ")}` : ""}`,
-        })),
-      });
-      if (!busName || busName === overview.currentBus) continue;
+      const busName = await withWideDialog<string | undefined>(
+        context,
+        context.ui.dialog.select({
+          title: "Bus activo en este proyecto",
+          current: overview.currentBus,
+          options: buildBusPickerOptions(buses, { includeNew: true }),
+        }),
+      );
+      if (!busName) continue;
+      let targetBusName: string = busName;
+      if (busName === "__new__") {
+        const newBus = await askBusName(context);
+        if (!newBus) continue;
+        try {
+          const created: any = await bus.createBus({ bus: newBus });
+          if (created && created.ok === false) {
+            await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(created) });
+            continue;
+          }
+        } catch (error) {
+          await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(error) });
+          continue;
+        }
+        targetBusName = newBus;
+      } else if (busName === overview.currentBus) {
+        continue;
+      }
       try {
-        const switched: any = await bus.use({ bus: busName });
+        const switched: any = await bus.use({ bus: targetBusName });
         if (switched && switched.ok === false) {
           await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(switched) });
           continue;
@@ -270,21 +448,111 @@ async function configure(context: any, bus: BusClient): Promise<void> {
         await context.ui.dialog.alert({ title: "Agent Bus · error", message: describe(error) });
         continue;
       }
-      context.ui.toast.show({ title: "Agent Bus", message: `Bus activo: ${busName}`, variant: "success" });
+      context.ui.toast.show({
+        title: "Agent Bus",
+        message: `Bus activo: ${targetBusName}`,
+        variant: "success",
+      });
+      continue;
+    }
+    if (choice === "members") {
+      const buses = (overview.buses ?? []) as Array<{
+        name: string;
+        active: boolean;
+        members: Array<{ alias: string; sessionID: string; role: string; title?: string }>;
+      }>;
+      if (buses.length === 0) {
+        await context.ui.dialog.alert({ title: "Agent Bus", message: "No hay buses registrados." });
+        continue;
+      }
+      const picked = await withWideDialog(
+        context,
+        context.ui.dialog.select({
+          title: "Miembros de qué bus",
+          options: buses.map((b) => ({
+            title: `${b.active ? "● " : ""}${b.name}`,
+            value: b.name,
+            description: `${b.members.length} miembros`,
+          })),
+        }),
+      );
+      if (!picked) continue;
+      const target = buses.find((b) => b.name === picked);
+      const members = [...(target?.members ?? [])].sort((a, b) => a.alias.localeCompare(b.alias));
+      if (members.length === 0) {
+        await alertWide(context, `Agent Bus · miembros de ${picked}`, "(bus vacío)");
+        continue;
+      }
+      const memberAlias = await withWideDialog(
+        context,
+        context.ui.dialog.select({
+          title: `Miembros de ${picked} (${members.length})`,
+          options: members.map((m) => ({
+            title: m.title && m.title !== m.alias ? `${m.alias} · ${m.title}` : m.alias,
+            value: m.alias,
+            description: `rol: ${m.role}`,
+            footer: m.sessionID,
+          })),
+          search: (query: string, options: Array<{ title: string; value: string }>) =>
+            options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase())),
+        }),
+      );
+      if (!memberAlias) continue;
+      const member = members.find((m) => m.alias === memberAlias)!;
+      await alertWide(
+        context,
+        `Agent Bus · ${member.alias}`,
+        [
+          `Alias: ${member.alias}`,
+          `Rol: ${member.role}`,
+          `Título: ${member.title ?? "(sin título)"}`,
+          `Sesión: ${member.sessionID}`,
+          `Bus: ${picked}`,
+        ].join("\n"),
+      );
       continue;
     }
     if (choice === "view") {
+      const aliasRows = (overview.aliases ?? []) as Array<{
+        alias: string;
+        sessionID: string;
+        role: string;
+        title?: string;
+      }>;
+      if (aliasRows.length === 0) {
+        await context.ui.dialog.alert({
+          title: "Agent Bus · alias",
+          message: "Sin alias. Añade una sesión para empezar.",
+        });
+        continue;
+      }
       const titleById = new Map<string, string>(
         (overview.sessions as Array<{ id: string; title: string }>).map((s) => [s.id, s.title]),
       );
-      const lines = overview.aliases.map((a: any) => {
-        const title = typeof a.title === "string" && a.title ? a.title : titleById.get(a.sessionID);
-        return `${a.alias} (${a.role}) → ${a.sessionID}` + (title && title !== a.alias ? ` · ${title}` : "");
-      });
-      await context.ui.dialog.alert({
-        title: "Agent Bus · alias",
-        message: lines.length ? lines.join("\n") : "Sin alias. Añade una sesión para empezar.",
-      });
+      const pickedAlias = await withWideDialog<string | undefined>(
+        context,
+        context.ui.dialog.select({
+          title: `Alias del bus ${overview.currentBus} (${aliasRows.length})`,
+          options: buildAliasOptions(aliasRows),
+          search: (query: string, options: Array<{ title: string; value: string }>) =>
+            options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase())),
+        }),
+      );
+      if (!pickedAlias) continue;
+      const row = aliasRows.find((a) => a.alias === pickedAlias);
+      if (!row) continue;
+      const title = row.title || titleById.get(row.sessionID);
+      await alertWide(
+        context,
+        `Agent Bus · ${row.alias}`,
+        [
+          `Alias: ${row.alias}`,
+          `Rol: ${row.role}`,
+          `Título: ${title ?? "(sin título)"}`,
+          `Sesión: ${row.sessionID}`,
+          `Bus: ${overview.currentBus}`,
+        ].join("\n"),
+      );
       continue;
     }
     if (choice === "report") {
@@ -346,7 +614,7 @@ async function configure(context: any, bus: BusClient): Promise<void> {
       });
       continue;
     }
-    const sessionID = await context.ui.dialog.select({
+    const sessionID = await withWideDialog<string | undefined>(context, context.ui.dialog.select({
       title: "Sesiones del proyecto",
       options: sessions.map((s, i) => ({
         title: `${i + 1}. ${connectedBy.has(s.id) ? "● " : ""}${s.title || s.id}`,
@@ -355,19 +623,21 @@ async function configure(context: any, bus: BusClient): Promise<void> {
       })),
       search: (query: string, options: Array<{ title: string; value: string }>) =>
         options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase())),
-    });
+    }));
     if (!sessionID) continue;
     // Bus destino de esta sesión: el activo por defecto, otro existente, o uno nuevo.
     const knownBuses = (overview.buses ?? []) as Array<{ name: string; members: Array<unknown> }>;
     let targetBus: string | undefined = overview.currentBus;
     {
-      const picked = await context.ui.dialog.select({
+      const picked = await withWideDialog<string | undefined>(context, context.ui.dialog.select({
         title: "Bus para esta sesión",
+        current: overview.currentBus,
         options: [
           {
-            title: `● ${overview.currentBus} (activo)`,
+            title: overview.currentBus,
             value: overview.currentBus,
-            description: "Bus activo en este proyecto",
+            description: `${knownBuses.find((b) => b.name === overview.currentBus)?.members.length ?? 0} miembros`,
+            category: "ACTIVO",
           },
           ...knownBuses
             .filter((b) => b.name !== overview.currentBus)
@@ -375,40 +645,29 @@ async function configure(context: any, bus: BusClient): Promise<void> {
               title: b.name,
               value: b.name,
               description: `${b.members.length} miembros`,
+              category: "OTROS BUSES",
             })),
-          { title: "Crear un bus nuevo…", value: "__new__" },
+          { title: "Crear un bus nuevo…", value: "__new__", category: "NUEVO" },
         ],
-      });
+      }));
       if (!picked) continue;
       if (picked === "__new__") {
-        let newBus = await context.ui.dialog.prompt({
-          title: "Nombre del nuevo bus",
-          description: "Token sin espacios (p. ej. pruebas)",
-          placeholder: "pruebas",
-        });
-        while (newBus && !isValidBusName(newBus)) {
-          await context.ui.dialog.alert({
-            title: "Nombre de bus no válido",
-            message: `"${newBus}" no es válido: usa un solo token sin espacios ni símbolos.`,
-          });
-          newBus = await context.ui.dialog.prompt({
-            title: "Nombre del nuevo bus",
-            description: "Token sin espacios (p. ej. pruebas)",
-            placeholder: "pruebas",
-          });
-        }
+        const newBus = await askBusName(context, "Nombre del nuevo bus");
         if (!newBus) continue;
         targetBus = newBus;
       } else {
         targetBus = picked;
       }
     }
-    const askAlias = () =>
-      context.ui.dialog.prompt({
-        title: "Alias",
-        description: "Nombre corto para referirse a la sesión en el bus",
-        placeholder: "beam",
-      });
+    const askAlias = (): Promise<string | undefined> =>
+      withWideDialog(
+        context,
+        context.ui.dialog.prompt({
+          title: "Alias",
+          description: "Nombre corto para referirse a la sesión en el bus",
+          placeholder: "beam",
+        }),
+      );
     let alias = await askAlias();
     while (alias && !isValidAliasName(alias)) {
       // Validar antes de llamar al RPC: un alias con espacios se rechaza aquí
@@ -422,14 +681,14 @@ async function configure(context: any, bus: BusClient): Promise<void> {
       alias = await askAlias();
     }
     if (!alias) continue;
-    const role = await context.ui.dialog.select({
+    const role = await withWideDialog(context, context.ui.dialog.select({
       title: "Rol de este agente",
       options: [
         { title: "Lead · coordina y decide", value: "lead" },
         { title: "Dev · implementa su área", value: "dev" },
         { title: "Reviewer · revisa sin editar", value: "reviewer" },
       ],
-    });
+    }));
     if (!role) continue;
     try {
       const saved: any = await bus.setAlias({ alias, sessionID, role, bus: targetBus });
@@ -488,7 +747,7 @@ export default Plugin.define({
             } catch (error) {
               await context.ui.dialog.alert({
                 title: "Agent Bus · error",
-                message: describe(error),
+                message: describeForDialog(error),
               });
             }
           },
@@ -505,7 +764,7 @@ export default Plugin.define({
             } catch (error) {
               await context.ui.dialog.alert({
                 title: "Agent Bus · error",
-                message: describe(error),
+                message: describeForDialog(error),
               });
             }
           },

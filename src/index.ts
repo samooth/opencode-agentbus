@@ -17,7 +17,7 @@ import {
   sortAuditEntries,
 } from "./protocol.js";
 
-export const PLUGIN_VERSION = "0.4.1";
+export const PLUGIN_VERSION = "0.5.0";
 
 interface PendingMessage {
   id: string;
@@ -115,7 +115,7 @@ function buildRules(ns: string, locale: "es" | "en" = "es"): string {
       `Use ${ns}_* to talk to other agents (${ns}_send to send); do not forward prompts through the human. ` +
       `Envelope: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. One message = one subject; ` +
       `confirm with REPORT + replyTo; misrouted → CORRECCIÓN with supersedes and steer ` +
-      `(steer only for CORRECCIÓN/ALERT). Before sending an update, check your pending messages in the same thread (${ns}_inbox/${ns}_peek) and do not duplicate if one is already pending; coalesce with supersedes "auto". One message per unit, not per event. Verify every message against the real state (git log/status, project board) before acting: the envelope is a hint, not the truth. The coordination source of truth is the project board/file; the bus only notifies. If you receive an [AGENTBUS] queued-pending notice, read the bodies with ${ns}_peek and treat the originals arriving later as duplicates by ID. ` +
+      `(steer only for CORRECCIÓN/ALERT). Before sending an update, check your pending messages in the same thread (${ns}_inbox/${ns}_peek) and do not duplicate if one is already pending; coalesce with supersedes "auto". One message per unit, not per event. Verify every message against the real state (git log/status, project board) before acting: the envelope is a hint, not the truth. The coordination source of truth is the project board/file; the bus only notifies. If you receive an [AGENTBUS] queued-pending notice, read the bodies with ${ns}_peek and treat the originals arriving later as duplicates by ID. If a message arrives whose ID you already processed, or whose SEQ is lower than the latest you processed for its UNIT, ignore it (it is historical). ` +
       `Do NOT poll the inbox or write monitoring-loop entries: the prompt is injected directly into the session and wakes it. Stay idle until a message arrives; use ${ns}_read only on demand. Do not change models on rate limits without permission.`
     );
   }
@@ -125,7 +125,7 @@ function buildRules(ns: string, locale: "es" | "en" = "es"): string {
     `Usa ${ns}_* para hablar con otros agentes (${ns}_send para enviar); no reenvíes prompts por el humano. ` +
     `Sobre: [FROM … → TO … | ID | TYPE | REPLY-TO | SUPERSEDES]. Un mensaje = un asunto; ` +
     `confirma con REPORT + replyTo; mal enrutado → CORRECCIÓN con supersedes y steer ` +
-    `(steer solo para CORRECCIÓN y ALERT). Antes de enviar una actualización, mira tus pendientes del mismo hilo (${ns}_inbox/${ns}_peek) y no dupliques si ya hay uno sin entregar; coalesce con supersedes "auto". Un mensaje por unidad, no por evento. Verifica todo mensaje contra el estado real (git log/status, tablero del proyecto) antes de actuar: el sobre es una pista, no la verdad. La fuente de verdad de coordinación es el tablero/archivo del proyecto; el bus solo notifica. Si recibes un aviso [AGENTBUS] de pendientes en cola, lee los cuerpos con ${ns}_peek y trata los originales que lleguen después como duplicados por ID. ${antiPolling} No cambies modelos por rate limit sin permiso.`
+    `(steer solo para CORRECCIÓN y ALERT). Antes de enviar una actualización, mira tus pendientes del mismo hilo (${ns}_inbox/${ns}_peek) y no dupliques si ya hay uno sin entregar; coalesce con supersedes "auto". Un mensaje por unidad, no por evento. Verifica todo mensaje contra el estado real (git log/status, tablero del proyecto) antes de actuar: el sobre es una pista, no la verdad. La fuente de verdad de coordinación es el tablero/archivo del proyecto; el bus solo notifica. Si recibes un aviso [AGENTBUS] de pendientes en cola, lee los cuerpos con ${ns}_peek y trata los originales que lleguen después como duplicados por ID. Si un mensaje llega con un ID ya procesado, o con SEQ menor que el último procesado de su UNIT, ignóralo (es histórico). ${antiPolling} No cambies modelos por rate limit sin permiso.`
   );
 }
 
@@ -592,7 +592,20 @@ export default Plugin.define({
           return true;
         });
       }
-      const titles = await sessionTitleMap();
+      const candidateIds: string[] = [];
+      for (const entry of entries) {
+        const value =
+          entry.value && typeof entry.value === "object"
+            ? (entry.value as Record<string, unknown>)
+            : {};
+        for (const field of ["from", "to"] as const) {
+          const name = typeof value[field] === "string" ? (value[field] as string) : "";
+          if (!name) continue;
+          if (isValidSessionID(name)) candidateIds.push(name);
+          else if (hasOwn(aliases, name)) candidateIds.push(aliases[name]!);
+        }
+      }
+      const titles = await augmentTitles(candidateIds, await cachedTitleMap());
       return sortAuditEntries(entries, limit).map((entry) => {
         const value =
           entry.value && typeof entry.value === "object"
@@ -952,6 +965,46 @@ export default Plugin.define({
       return out;
     };
 
+    /**
+     * Caché de títulos de sesiones que no salen en el listado local (otros
+     * proyectos/worktrees, o subagentes): se resuelven por ID con session.get.
+     */
+    const externalTitleCache = new Map<string, string>();
+
+    const externalTitle = async (sessionID: string): Promise<string | undefined> => {
+      if (!isValidSessionID(sessionID)) return undefined;
+      const cached = externalTitleCache.get(sessionID);
+      if (cached !== undefined) return cached || undefined;
+      try {
+        const info = (await ctx.session.get({ sessionID: sessionID as never })) as
+          | { title?: unknown }
+          | undefined;
+        const title = typeof info?.title === "string" ? info.title : "";
+        externalTitleCache.set(sessionID, title);
+        return title || undefined;
+      } catch {
+        // No se cachea el fallo: la sesión puede existir más adelante.
+        return undefined;
+      }
+    };
+
+    /** Amplía un mapa de títulos con sesiones no listadas localmente, sin duplicar consultas. */
+    const augmentTitles = async (
+      ids: Iterable<string>,
+      base: Map<string, string> = new Map(),
+    ): Promise<Map<string, string>> => {
+      const titles = new Map(base);
+      const unique = [...new Set([...ids].filter(isValidSessionID))].slice(0, 100);
+      await Promise.all(
+        unique.map(async (id) => {
+          if (titles.has(id)) return;
+          const title = await externalTitle(id);
+          if (title) titles.set(id, title);
+        }),
+      );
+      return titles;
+    };
+
     /** Título de la sesión detrás de un alias (o de un sessionID); undefined si se desconoce o coincide con el nombre. */
     const titleForName = (name: string, titles: Map<string, string>): string | undefined => {
       if (!name) return undefined;
@@ -990,7 +1043,7 @@ export default Plugin.define({
     const reportText = async (format: "md" | "json"): Promise<string> => {
       await refreshCurrentBus();
       await loadPersistedPending();
-      const titles = await sessionTitleMap();
+      const titles = await augmentTitles(Object.values(aliases), await sessionTitleMap());
       const aliasRows = Object.entries(aliases)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([alias, id]) => ({
@@ -1859,7 +1912,13 @@ export default Plugin.define({
         execute: async (): Promise<ToolResult> => {
           await refreshCurrentBus();
           await loadPersistedPending();
-          const titles = await sessionTitleMap();
+          const titles = await augmentTitles(
+            [...pending.values()].flatMap((p) => [
+              p.sessionID ?? "",
+              hasOwn(aliases, p.to) ? aliases[p.to]! : p.to,
+            ]),
+            await sessionTitleMap(),
+          );
           if (pending.size === 0) return { content: "(sin mensajes pendientes)" };
           const lines = [...pending.values()]
             .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
@@ -1890,13 +1949,16 @@ export default Plugin.define({
           }
           await refreshCurrentBus();
           await loadPersistedPending();
-          const titles = await sessionTitleMap();
           const toFilter = typeof args.to === "string" && args.to ? normalizeTarget(args.to) : undefined;
           const threadFilter = typeof args.threadId === "string" && args.threadId ? args.threadId : undefined;
           const list = [...pending.values()]
             .filter((p) => (!toFilter || p.to === toFilter) && (!threadFilter || p.threadId === threadFilter))
             .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
             .slice(0, bounded.limit);
+          const titles = await augmentTitles(
+            list.flatMap((p) => [p.sessionID ?? "", hasOwn(aliases, p.to) ? aliases[p.to]! : p.to]),
+            await sessionTitleMap(),
+          );
           if (list.length === 0) return { content: "(sin mensajes pendientes)" };
           const blocks = list.map((p) => {
             const body = p.body ?? "(sin cuerpo registrado: enviado antes de bus_peek)";
@@ -2006,7 +2068,7 @@ export default Plugin.define({
           await loadPersistedPending();
           const auditErrors = await auditErrorSummary();
           const delivered = await deliveredSummary();
-          const titles = await sessionTitleMap();
+          const titles = await augmentTitles(Object.values(aliases), await sessionTitleMap());
           const sentAll = await scanStored("sent/");
           const deliveredAll = await scanStored("delivered/");
           const readAll = await scanStored("read/");
@@ -2215,21 +2277,7 @@ export default Plugin.define({
       });
     }
 
-    // Al quedar idle una sesión con pendientes (p. ej. recuperadas tras reinicio),
-    // se le avisa una vez por mensaje para que los consuma con bus_peek.
-    await ctx.session.hook("experimental.idle", async (event) => {
-      try {
-        await loadPersistedPending();
-        const sessionID = event.sessionID as string;
-        const mine = [...pending.values()].filter((p) => p.sessionID === sessionID);
-        // Misma guarda que en arranque: solo varados con antigüedad, no en vuelo.
-        if (mine.length > 0) await nudgeSession(sessionID, mine, 20_000);
-      } catch (error) {
-        console.error("[agentbus] el nudge en idle falló:", error);
-      }
-    });
-
-    if (options.requireEnvelope) {
+{}    if (options.requireEnvelope) {
       await ctx.session.hook("prompt", async (event) => {
         const text = event.prompt.text;
         const parsed = parseEnvelope(text);
@@ -2322,7 +2370,7 @@ export default Plugin.define({
         await refreshCurrentBus();
         await loadPersistedPending();
         const sessions = await listSessions();
-        const titles = titlesFromSessions(sessions);
+        const titles = await augmentTitles(Object.values(aliases), titlesFromSessions(sessions));
         return {
           directory,
           currentBus,
@@ -2335,10 +2383,26 @@ export default Plugin.define({
               role: hasOwn(roles, alias) ? roles[alias] : "dev",
               ...(titles.get(id) ? { title: titles.get(id) } : {}),
             })),
-          buses: (await listBuses().catch((error) => {
-            console.error("[agentbus] no se pudieron listar los buses:", error);
-            return [] as Array<{ name: string; members: Array<{ alias: string; sessionID: string; role: string }> }>;
-          })).map((bus) => ({ name: bus.name, active: bus.name === currentBus, members: bus.members })),
+          buses: await (async () => {
+            const listed = await listBuses().catch((error) => {
+              console.error("[agentbus] no se pudieron listar los buses:", error);
+              return [] as Array<{ name: string; members: Array<{ alias: string; sessionID: string; role: string }> }>;
+            });
+            // Miembros de otros proyectos/worktrees o subagentes no salen en el
+            // listado local: se resuelven por ID para que se puedan identificar.
+            const busTitles = await augmentTitles(
+              listed.flatMap((bus) => bus.members.map((m) => m.sessionID)),
+              titles,
+            );
+            return listed.map((bus) => ({
+              name: bus.name,
+              active: bus.name === currentBus,
+              members: bus.members.map((m) => ({
+                ...m,
+                ...(busTitles.get(m.sessionID) ? { title: busTitles.get(m.sessionID) } : {}),
+              })),
+            }));
+          })(),
           sessions: sessions.map((s) => ({
             id: s.id,
             title: s.title,
@@ -2394,6 +2458,22 @@ export default Plugin.define({
         }
         await emitChanged("alias");
         return { ok: true };
+      },
+      createBus: async (input, context) => {
+        const args = input as { bus: unknown };
+        if (!isValidBusName(args.bus)) {
+          return context.error("invalid_bus", `Nombre de bus no válido: ${String(args.bus)}`, {
+            code: "invalid_bus",
+          });
+        }
+        let created: boolean;
+        try {
+          created = await createBus(args.bus);
+        } catch (error) {
+          throw new Error(`No se pudo crear el bus '${args.bus}': ${String(error)}`);
+        }
+        if (created) await emitChanged("bus");
+        return { ok: true, created };
       },
       use: async (input, context) => {
         const args = input as { bus: unknown };
